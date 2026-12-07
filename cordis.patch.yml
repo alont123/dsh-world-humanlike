@@ -1,0 +1,5 @@
+- insert:
+    - id: humanlike
+      name: dsh-world-humanlike
+      config:
+        bindings: []
