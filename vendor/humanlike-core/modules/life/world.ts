@@ -337,6 +337,8 @@ export class LifeWorld implements World {
     const mood = this.opts.moodOverride?.() || s.mood;
     const base = Object.entries(TONE_OF).find(([k]) => mood.startsWith(k))?.[1] ?? TONE_FALLBACK;
     const mod = energyModifier(s.energy);
+    // 防止「困/懒/丧」与「精力充足」在同一句里自相矛盾
+    if (mod && s.energy > ENERGY_HIGH && /困|懒|丧|提不起劲/.test(base)) return base;
     return mod ? `${base}；${mod}` : base;
   }
 

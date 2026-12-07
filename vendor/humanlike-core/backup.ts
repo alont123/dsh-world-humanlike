@@ -2,6 +2,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, unlinkSyn
 import { join } from 'node:path'
 
 import { readJsonSafe, writeJsonAtomic } from './store-util.ts'
+import { assertPathWithin } from './safety/path-guard.ts'
 
 export interface ReloadableModule {
   reload?: () => void
@@ -75,7 +76,7 @@ export async function importWorldBackup(
     const content = files[entry.key]
     if (!content || typeof content !== 'object') continue
     if (entry.enabled !== false) entry.target?.flushPending?.()
-    const targetPath = join(ctx.moduleDataDir, entry.file)
+    const targetPath = assertPathWithin(join(ctx.moduleDataDir, entry.file), [ctx.moduleDataDir])
     if (existsSync(targetPath)) {
       copyFileSync(targetPath, `${targetPath}.bak-${ts}`)
     }
@@ -110,8 +111,8 @@ export function recoverCorruptBackup(
   const originalName = name.replace(/\.corrupt-\d+$/, '')
   if (!originalName || originalName === name) throw new Error('无效的损坏备份名')
   mkdirSync(ctx.moduleDataDir, { recursive: true })
-  const backupPath = join(ctx.moduleDataDir, name)
-  const targetPath = join(ctx.moduleDataDir, originalName)
+  const backupPath = assertPathWithin(join(ctx.moduleDataDir, name), [ctx.moduleDataDir])
+  const targetPath = assertPathWithin(join(ctx.moduleDataDir, originalName), [ctx.moduleDataDir])
   if (!existsSync(backupPath)) throw new Error(`找不到损坏备份：${name}`)
 
   if (existsSync(targetPath)) {

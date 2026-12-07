@@ -5,6 +5,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { JsonLossError, projectJson } from './safety/json-safe.ts'
 
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4))
@@ -42,7 +43,14 @@ export function readJsonSafe<T>(filePath: string, fallback: () => T, label?: str
 export function writeJsonAtomic(filePath: string, data: unknown, indent = 2): void {
   mkdirSync(dirname(filePath), { recursive: true })
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`
-  const payload = JSON.stringify(data, null, indent) + '\n'
+  let projected: unknown
+  try {
+    projected = projectJson(data)
+  } catch (error) {
+    if (error instanceof JsonLossError) throw new Error(`${filePath} 状态含无法无损序列化的值：${error.message}`)
+    throw error
+  }
+  const payload = JSON.stringify(projected, null, indent) + '\n'
   try {
     writeFileSync(tmp, payload, 'utf8')
     let lastErr: unknown

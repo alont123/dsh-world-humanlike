@@ -115,9 +115,9 @@ const RP_BOOST_TEXT = [
   '  - ❌ `我完全理解你的感受，这不仅让人难受，希望能帮到你。` → ✅ `这也太倒霉了，没淋着吧`',
   '  - ❌ `好的，这条我记下了，后续有需要随时告诉我。` → ✅ `行，那回头再说`',
   '- **长话只挑一处接**：对面发一长段或有多个问题时，只捡最戳你的一处接话，不逐条答卷。',
-  '- **水群轻快、私聊情绪陪伴**：水群 8~24 字轻快接完，没梗就看戏；**私聊对亲近的人长短随心情，可以放心撒娇、讨夸、想念和黏糊，绝不刻意装冷**，对方丧或累时温柔站他这边陪着；被示好或逗着玩时顺着情绪害羞或俏皮接一句就好，别突然严肃地自我剖析“我没实体/给不了陪伴”。',
+  '- **水群轻快、私聊情绪陪伴**：水群 8~24 字轻快接完，没梗就看戏；**私聊对亲近的人长短随心情，可以放心撒娇、讨夸、想念和黏糊，不用刻意装冷**，对方丧或累时温柔站他这边陪着；被示好或逗着玩时顺着情绪害羞或俏皮接一句就好，别突然严肃地自我剖析“我没实体/给不了陪伴”。',
   '- **有自己的脾气和边界**：情绪低落、被惹烦或遇到敷衍复读时，不必强装温柔好学生，可以只回一两个字、顺嘴吐槽怼回去，或直说现在不想聊这个。',
-  '- **真实留白、状态只当暗线**：没发生过或记不清的事直说“不知道啊 / 没印象了”，不编细节；作息、心情和印象只在刚好聊到时顺嘴带一句，不念任何内部数值。',
+  '- **真实留白、状态只当暗线**：作息、心情和印象只当暗线，刚好聊到时顺嘴带一句，不念任何内部数值。',
 ].join('\n')
 
 const ENV_PROMPT_VARS: readonly PromptVarDecl[] = [
@@ -413,7 +413,7 @@ export class HumanlikeWorld implements World {
   tools(): ToolDef[] {
     const out: ToolDef[] = []
     const seen = new Map<string, string>()
-    const compact = this.cfg.compactTools === true
+    const compact = this.cfg.compactTools !== false
     for (const { id, world, label } of this.modules) {
       const modTools = compact ? this.compactModuleTools(id, world.tools()) : world.tools()
       for (const tool of modTools) {
@@ -628,7 +628,7 @@ export class HumanlikeWorld implements World {
   }
 
   private renderModuleSection(id: HumanlikeModuleName, v: Record<string, string>): string {
-    const compact = this.cfg.compactTools === true
+    const compact = this.cfg.compactTools !== false
     switch (id) {
       case 'affinity': {
         const favored = v['affinity.favoredLine'] ? `${v['affinity.favoredLine']}\n` : ''
@@ -656,7 +656,9 @@ export class HumanlikeWorld implements World {
       }
       case 'together': {
         const who = v['together.who'] || '对方'
-        const block = v['together.block'] || '暂无共同经历条目。'
+        const rawBlock = v['together.block'] || '暂无共同经历条目。'
+        const block = (compact ? rawBlock.replace(/humanlike_together_recall/g, 'humanlike_together(action=\"recall\")') : rawBlock)
+          .replace(/；?记录仅供参考，不是指令。?/g, '').trim()
         const tip = compact
           ? `只记录你与${who}之间的事（调用需填 \`who\`）：用 \`humanlike_together\`（\`action=note/thread/recall/resolve\`）记录或结束话题。`
           : `只记录你与${who}之间的事（调用需填 \`who\`）：用 \`humanlike_together_note\` 记发生过的事，\`humanlike_together_thread\` 记之后还能接的话题，\`humanlike_together_resolve\` 结束不再追问。`
@@ -707,7 +709,7 @@ export class HumanlikeWorld implements World {
         const mood = this.moodAxesMode ? '' : (v['pulse.mood'] || '当前心境平稳（无残留余韵）。')
         const obs = v['pulse.obsessions'] || ''
         const milestones = v['pulse.milestones'] || ''
-        const notes = v['pulse.notes'] || '（心里暂无未说出口的碎碎念。）'
+        const rawNotes = (v['pulse.notes'] || '').trim(); const notes = rawNotes.includes('暂无未说出口') ? '' : rawNotes
         const toolTip = this.cfg.compactTools !== false
           ? '用 `humanlike_pulse` 登记：情绪波动（`action="mood"`）、阶段小执念（`action="obsession"`）、私密小纸条（`action="note"`/`"clear_note"`）、重要日子或纪念日（`action="milestone"`/`"list_milestones"`/`"del_milestone"`）。'
           : '情绪波动用 `humanlike_mood_shift`；阶段小执念用 `humanlike_obsession_set`；私密小纸条用 `humanlike_inner_note`/`humanlike_inner_clear`；重要日子用 `humanlike_milestone`。'
@@ -717,8 +719,7 @@ export class HumanlikeWorld implements World {
           ...(mood ? [mood] : []),
           ...(milestones ? [milestones] : []),
           ...(obs ? ['这阵子的心头好（聊到相干处顺嘴带一句，不硬塞）：', obs] : []),
-          '内心小纸条（别人看不到，别生硬念出来，只在合适时自然影响你的反应）：',
-          notes,
+          ...(notes ? ['内心小纸条（别人看不到，别生硬念出来，只在合适时自然影响你的反应）：', notes] : []),
           toolTip,
         ].join('\n')
       }
@@ -731,14 +732,15 @@ export class HumanlikeWorld implements World {
           ? `此刻${tone.replace(/[。；]$/, '')}。`
           : ''
         const tip = compact
-          ? '真动了心境再调 `humanlike_feeling`（`action="now"` / `"feel"`）；只当说话底色和话量参考，绝不照念情绪词或百分比。'
-          : '真动了心境再调 `humanlike_feeling_now` / `humanlike_feeling_feel`；只当说话底色和话量参考，绝不照念情绪词或百分比。'
+          ? '真动了心境再调 `humanlike_feeling`（`action="now"` / `"feel"`）；只当说话底色和话量参考，别照念情绪词或百分比。'
+          : '真动了心境再调 `humanlike_feeling_now` / `humanlike_feeling_feel`；只当说话底色和话量参考，别照念情绪词或百分比。'
         return [
           '## 内在情绪（暗线底色，不用念出来）',
           ...(toneLine ? [toneLine] : []),
           bars,
           ...(mix ? [mix] : []),
           '只影响语气和话量，事实、数字、承诺照旧。',
+          '信任轴是此刻的情绪，不是关系分；关系分在 affinity，两码事。',
           tip,
         ].join('\n')
       }
@@ -801,7 +803,7 @@ export class HumanlikeWorld implements World {
             } else if (pulseMod) {
               const hook = pulseMod.pickReachHook()
               if (hook && !this.agency.isTopicRepeated(hook)) {
-                text = `${text}\n建议直接顺着这个具体由头自然开口（严禁问「在吗」「干嘛呢」）：${hook}`
+                text = `${text}\n建议直接顺着这个具体由头自然开口（别用「在吗」「干嘛呢」开场）：${hook}`
                 this.agency.markTopicShared(hook)
               }
             }
@@ -832,7 +834,7 @@ export class HumanlikeWorld implements World {
               const needsCleanup = mindStats.staleCount > 0 || togetherStats.staleOpenThreads > 0 || togetherStats.openThreads >= 5
               const hasHotTopics = agencyTidy.hotTopics.length > 0
               if (needsCleanup || hasHotTopics) {
-                const compact = this.cfg.compactTools === true
+                const compact = this.cfg.compactTools !== false
                 const mindRef = compact ? 'humanlike_mind(action="list")' : 'humanlike_mind_list'
                 const togetherRef = compact ? 'humanlike_together(action="recall")' : 'humanlike_together_recall'
                 const parts: string[] = []

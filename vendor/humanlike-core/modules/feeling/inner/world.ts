@@ -37,6 +37,8 @@ interface AxisState {
   v: number;
   /** 记录时刻，ISO 字符串 */
   at: string;
+  /** 有原因的情绪保持到这个时刻之前不衰减；过后从这一刻重新开始淡 */
+  causeUntil?: string;
 }
 
 /** 一条「为什么」。她主动查才看得到，不会自己钻进提示词。 */
@@ -45,6 +47,10 @@ interface FeelingNote {
   why: string;
   /** 那一下动了哪几条轴、动了多少 */
   moved: Record<string, number>;
+  /** 这次为什么动：按轴的正负极性粗分。只存不用，留给以后查账 */
+  appraisal?: 'positive' | 'negative' | 'mixed';
+  /** 显著度 0~1：动的幅度和。只存不用 */
+  salience?: number;
 }
 
 /**
@@ -115,14 +121,18 @@ function round3(n: number): number {
  * 两个分开传，因为反向：反刍要慢（>1），心情好要快（<1），塞进同一个数会被
  * `Math.max(1, …)` 把小于 1 的那边吃掉。
  */
-function decayed(spec: AxisSpec, state: AxisState | undefined, nowMs: number, scale: number, axisScale = 1, speed = 1): number {
+export function decayed(spec: AxisSpec, state: AxisState | undefined, nowMs: number, scale: number, axisScale = 1, speed = 1): number {
   if (!state) return spec.base;
   const at = Date.parse(state.at);
   if (!Number.isFinite(at)) return spec.base;
+  // 有原因的情绪：原因还在时保持记录值；原因结束后从那一刻重新起算，避免突然下坠。
+  const causeUntil = state.causeUntil ? Date.parse(state.causeUntil) : Number.NaN;
+  if (Number.isFinite(causeUntil) && nowMs < causeUntil) return clamp(state.v, 0, 1);
+  const startMs = Number.isFinite(causeUntil) ? Math.max(at, causeUntil) : at;
   const fast = clamp(speed, 0.05, 1);
   const halfMinutes = Math.max(1, spec.halfLife * Math.max(0.1, scale) * Math.max(1, axisScale) * fast);
   const halfMs = halfMinutes * 60_000;
-  const elapsed = Math.max(0, nowMs - at);
+  const elapsed = Math.max(0, nowMs - startMs);
   const factor = Math.pow(0.5, elapsed / halfMs);
   return clamp(spec.base + (state.v - spec.base) * factor, 0, 1);
 }
@@ -133,6 +143,43 @@ export interface FeelingRow {
   v: number;
   /** 跟基线差多少：正＝有这股，负＝比平常还低 */
   dev: number;
+}
+
+/** 惯性后的写入值：不一步跳到目标，只走目标差的 mix（1＝直接写入）。 */
+export function blendedNext(current: number, delta: number, mix: number): number {
+  const target = clamp(current + delta, 0, 1);
+  return clamp(current + (target - current) * clamp(mix, 0.2, 1), 0, 1);
+}
+
+/** 一条 note 的粗分类：极性看轴（负面轴取反），显著度看幅度和。只存不用。 */
+export function summarizeMove(moved: Record<string, number>): { appraisal: 'positive' | 'negative' | 'mixed'; salience: number } {
+  const impact = Object.entries(moved).reduce((sum, [key, delta]) => sum + (NEGATIVE_KEYS.has(key) ? -delta : delta), 0);
+  return {
+    appraisal: impact > 0.05 ? 'positive' : impact < -0.05 ? 'negative' : 'mixed',
+    salience: round2(Math.min(1, Object.values(moved).reduce((sum, delta) => sum + Math.abs(delta), 0))),
+  };
+}
+
+export interface HeldLabel { key: string; at: number }
+
+/** 心情词保持：最上面那条至少挂 holdMinutes（若它仍明显），防一两轮内来回抖。 */
+export function holdTopLabel(
+  picked: FeelingRow[],
+  rows: FeelingRow[],
+  held: HeldLabel | null,
+  nowMs: number,
+  opts: { holdMinutes: number; floor: number },
+): { picked: FeelingRow[]; held: HeldLabel | null } {
+  const top = picked[0];
+  if (!top) return { picked, held };
+  if (opts.holdMinutes <= 0) return { picked, held: { key: top.spec.key, at: nowMs } };
+  const canHold = held !== null && held.key !== top.spec.key && nowMs - held.at < opts.holdMinutes * 60_000;
+  const heldRow = canHold ? rows.find((row) => row.spec.key === held!.key) : undefined;
+  if (canHold && heldRow && heldRow.dev >= Math.max(0.01, opts.floor)) {
+    return { picked: [heldRow, ...picked.slice(1).filter((row) => row.spec.key !== heldRow.spec.key)], held };
+  }
+  if (!held || held.key !== top.spec.key) return { picked, held: { key: top.spec.key, at: nowMs } };
+  return { picked, held };
 }
 
 /** PAD 投影：三条粗略的坐标，只给面板看，不进提示词。 */
@@ -200,6 +247,8 @@ export function feelingToolSpecs(): ToolSpec[] {
 export class FeelingWorld implements World {
   readonly id = 'feeling';
   private data: FeelingFile = { version: 1, axes: {}, notes: [], history: [] };
+  /** 前缀心情词的保持状态（只在内存里，重启即清）：防一两轮内来回抖 */
+  private heldLabel: { key: string; at: number } | null = null;
   private host: WorldHost | null = null;
   private dirty = false;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -400,11 +449,15 @@ export class FeelingWorld implements World {
    */
   private barsText(nowMs: number): string {
     const rows = this.activeRows(nowMs);
-    if (!rows.length) return '（此刻很平，没什么起伏。）';
+    if (!rows.length) { this.heldLabel = null; return '（此刻很平，没什么起伏。）'; }
     const mood = rows.filter(row => row.spec.layer === 'mood').slice(0, 2);
     const acute = rows.filter(row => row.spec.layer === 'emotion').slice(0, 1);
-    const picked = [...mood, ...acute];
-    return picked.map(row => `${row.spec.label} ${Math.round(row.v * 100)}%`).join('、');
+    const result = holdTopLabel([...mood, ...acute], rows, this.heldLabel, nowMs, {
+      holdMinutes: Math.max(0, this.cfg.labelHoldMinutes),
+      floor: Math.max(0.01, this.cfg.promptFloor),
+    });
+    this.heldLabel = result.held;
+    return result.picked.map(row => `${row.spec.label} ${Math.round(row.v * 100)}%`).join('、');
   }
 
   /** 轮上相邻的两条叠在一起，才是那种说不清的感觉。 */
@@ -872,8 +925,14 @@ export class FeelingWorld implements World {
       const spec = AXIS_BY_KEY.get(key)!;
       const current = currentByKey.get(key) ?? this.currentOf(key, nowMs);
       const delta = clamp(num, -0.6, 0.6);
-      const next = clamp(current + delta, 0, 1);
-      this.data.axes[key] = { v: round2(next), at: new Date(nowMs).toISOString() };
+      // 惯性：不一步跳到目标，只走目标差的几成（1＝直接写入，即旧行为）。
+      const next = blendedNext(current, delta, this.cfg.inertiaMix);
+      // 有原因的情绪：大动作后保持一段时间不衰减，之后从那一刻重新起算。
+      const holdMinutes = Math.max(0, this.cfg.causeHoldMinutes);
+      const causeUntil = holdMinutes > 0 && Math.abs(delta) >= 0.3
+        ? new Date(nowMs + holdMinutes * 60_000).toISOString()
+        : undefined;
+      this.data.axes[key] = { v: round2(next), at: new Date(nowMs).toISOString(), ...(causeUntil ? { causeUntil } : {}) };
       moved[key] = round2(next - current);
       touched.push(`${spec.label} ${Math.round(next * 100)}%`);
     }
@@ -887,7 +946,8 @@ export class FeelingWorld implements World {
     // 不管写没写 why，「拨过」都算记过——提醒的是「账本空了多久」，不是「有没有写原因」
     this.data.lastMovedAt = new Date(nowMs).toISOString();
     if (why && Math.max(0, Math.floor(this.cfg.keepNotes)) > 0) {
-      this.data.notes.push({ at: new Date(nowMs).toISOString(), why, moved });
+      const summary = summarizeMove(moved);
+      this.data.notes.push({ at: new Date(nowMs).toISOString(), why, moved, ...summary });
       this.pruneNotes(nowMs);
     }
 

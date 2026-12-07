@@ -12,6 +12,7 @@ import type { HumanlikeModuleName } from './config.ts'
 import type { CrossWorldAggregator } from './cross-world.ts'
 import type { CustomStore } from './custom-store.ts'
 import type { RhythmScheduler } from './rhythm.ts'
+import { readConsent } from './safety/consent-ledger.ts'
 
 const APPROX_BYTES_PER_TOKEN = 2.2
 
@@ -84,6 +85,7 @@ export async function buildDoctorSnapshot(ctx: DoctorContext): Promise<Record<st
     modules: enabled,
     dataFiles: fileHealth,
     corruptBackups,
+    consentLedger: readConsent(ctx.moduleDataDir, 10),
     rhythm: ctx.rhythm.status(),
     agency: ctx.agency.snapshot(),
     crossWorld: {

@@ -10,6 +10,7 @@ import type { Language } from 'cortico/core/language.ts'
 import { nowIso } from 'cortico/core/util.ts'
 import { MIND_CONFIG_GROUP, MIND_DEFAULTS, type MindConfigSection } from './config.ts'
 import { createDebouncedJsonWriter, readJsonSafe, type DebouncedJsonWriter } from '../../store-util.ts'
+import { classifyRetry } from '../../safety/retry-policy.ts'
 import type { RhythmScheduler } from '../../rhythm.ts'
 import type { CrossWorldAggregator } from '../../cross-world.ts'
 
@@ -269,6 +270,12 @@ export class MindWorld implements World {
           }
           this.dirty = true
           this.flush()
+        } else if (ok === 'failed-permanent') {
+          // 不可重试的错误：不占三次重试，直接落未送达，条目仍可用 list 查到。
+          due.undelivered = true
+          this.log.warn('惦记提醒遇到不可重试的错误，已直接标记未送达', { id: due.id })
+          this.dirty = true
+          this.flush()
         } else if (this.dirty) {
           this.flush()
         }
@@ -328,7 +335,7 @@ export class MindWorld implements World {
     meta: Record<string, unknown>,
     materials: Material[] = [],
     gate: { urgent?: boolean; naturalShare?: boolean } = {},
-  ): Promise<'sent' | 'blocked' | 'failed'> {
+  ): Promise<'sent' | 'blocked' | 'failed' | 'failed-permanent'> {
     const host = this.host
     if (!host) return 'failed'
     const reservation = this.rhythm?.reserve({ urgent: gate.urgent, naturalShare: gate.naturalShare })
@@ -352,7 +359,8 @@ export class MindWorld implements World {
     } catch (error) {
       reservation?.cancel()
       this.log.warn('惦记推送失败', { type, err: String(error) })
-      return 'failed'
+      // 凭据/配额/上下文超限这类错误重试不会好，直接落未送达，别按固定次数空烧。
+      return classifyRetry(error) === 'stop' ? 'failed-permanent' : 'failed'
     }
   }
 

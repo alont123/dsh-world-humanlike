@@ -14,6 +14,7 @@ import { resolveRpBoost, type HumanlikeConfigSection, type HumanlikeModuleName }
 import type { CustomModuleScope, CustomStore, RpBoostMode } from './custom-store.ts'
 import type { ClicheHitRecord } from './hygiene.ts'
 import { auditPromptHealth, PROMPT_TARGET_CHARS } from './prompt-health.ts'
+import { appendConsent } from './safety/consent-ledger.ts'
 import type { RhythmScheduler } from './rhythm.ts'
 import type { AffinityWorld } from './modules/affinity/world.ts'
 import type { FeelingModule } from './modules/feeling/world.ts'
@@ -56,6 +57,18 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
   const togetherMod = findMod<TogetherWorld>('together')
   const mindMod = findMod<MindWorld>('mind')
   const voiceMod = findMod<VoiceWorld>('voice')
+
+  /** 破坏性操作留一笔授权账：动作、对象、结果，不记聊天原文。 */
+  const withConsent = <T>(action: string, detail: string, run: () => T): T => {
+    try {
+      const result = run()
+      appendConsent(ctx.moduleDataDir, { action, detail, ok: true })
+      return result
+    } catch (error) {
+      appendConsent(ctx.moduleDataDir, { action, detail, ok: false })
+      throw error
+    }
+  }
 
   if (method === 'overview') {
     const lifeVars = lifeMod ? await lifeMod.envPromptVars() : {}
@@ -167,7 +180,7 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
   }
   if (method === 'clearPersonEmotions') {
     if (!affinityMod) throw new Error('交情模块（affinity）未启用')
-    return { message: affinityMod.clearEmotions(String(payload.account ?? '')) }
+    return { message: withConsent('clearPersonEmotions', String(payload.account ?? ''), () => affinityMod.clearEmotions(String(payload.account ?? ''))) }
   }
   if (method === 'removeGroupVibe') {
     if (!affinityMod) throw new Error('交情模块（affinity）未启用')
@@ -179,12 +192,12 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
     return { message: hushed ? '已开启「先别吵」：所有主动推送暂停，直到你恢复。' : '已恢复主动提醒。' }
   }
   if (method === 'clearRhythmAudit') {
-    ctx.rhythm.clearAudit()
+    withConsent('clearRhythmAudit', 'rhythm-audit.jsonl', () => ctx.rhythm.clearAudit())
     return { message: '已清空闸门日志。' }
   }
   if (method === 'clearMood') {
     if (!pulseMod) throw new Error('心境脉冲模块（pulse）未启用')
-    return { message: pulseMod.clearMood() }
+    return { message: withConsent('clearMood', 'pulse.mood', () => pulseMod.clearMood()) }
   }
   if (method === 'editNote') {
     if (!pulseMod) throw new Error('心境脉冲模块（pulse）未启用')
@@ -221,7 +234,16 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
     ],
   })
   if (method === 'exportBackup') return exportWorldBackup(ctx.moduleDataDir)
-  if (method === 'importBackup') return importWorldBackup(backupCtx(), payload)
+  if (method === 'importBackup') {
+    try {
+      const result = await importWorldBackup(backupCtx(), payload)
+      appendConsent(ctx.moduleDataDir, { action: 'importBackup', detail: result.restored.join('、'), ok: true })
+      return result
+    } catch (error) {
+      appendConsent(ctx.moduleDataDir, { action: 'importBackup', detail: '失败', ok: false })
+      throw error
+    }
+  }
   if (method === 'upsertGroupVibe') {
     if (!affinityMod) throw new Error('交情模块（affinity）未启用')
     const tool = affinityMod.tools().find((t) => t.name === 'humanlike_group_vibe')
@@ -260,7 +282,7 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
       return { message: await feelingMod.feel({ changes, why: payload.why }) }
     }
     if (action === 'clearLinks') {
-      feelingMod.clearLinks()
+      withConsent('clearFeelingLinks', 'feeling-links.json', () => feelingMod.clearLinks())
       return { message: '已清空联动日志。' }
     }
     throw new Error('feelingAction 只支持 now、feel、clearLinks')

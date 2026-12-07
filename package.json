@@ -1,6 +1,6 @@
 {
   "name": "dsh-world-humanlike",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "DeepSeek Harness（DSH）养娃全功能人味扩展：完整适配 cortico-world-humanlike-alont1（全部 10 大子模块 + 自主念头 + 统一节律闸门 + AI 腔哨兵 + 内置 humanizer 技能）",
   "type": "module",
   "main": "./dist/index.js",
