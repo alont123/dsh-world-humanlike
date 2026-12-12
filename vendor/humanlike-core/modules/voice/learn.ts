@@ -5,6 +5,7 @@
  * 零模型调用、零网络调用；日桶里只有数字，原话只留在待审阅候选里，绝不进前缀。
  */
 import { createHash } from 'node:crypto'
+import { chatSpeaker, chatText } from '../../chat-events.ts'
 import { isInboundChatMessage } from '../affinity/world.ts'
 import { FREQUENCY_WORDS } from './frequency.ts'
 
@@ -94,13 +95,29 @@ export interface LearnSceneState {
 }
 
 export interface LearnState {
+  /** 旧版将 QQ 事件信封当成正文，数字不能混进新口径。 */
+  basis?: 'message-text'
   nextId: number
   scenes: Record<string, LearnSceneState>
-  /** 发言人 → 最近一句的文本哈希与时间；跨批去重与连发判定，不存原文。 */
+  /** 来源、场合、群与发言人组合键 → 最近一句的文本哈希与时间；跨批去重与连发判定，不存原文。 */
   last: Record<string, { hash: string; ts: number }>
   /** 按来源的诊断计数：上游改字段导致零采集时能看出来。 */
   received: Record<string, number>
   skipped: Record<string, number>
+}
+
+/** 对待加载的数据或备份副本原位清除待审原话。保留数字、已收录例句、人工样本及未识别字段。 */
+export function stripVoiceCandidates(raw: unknown): boolean {
+  const scenes = (raw as { learn?: { scenes?: unknown } } | null)?.learn?.scenes
+  if (!scenes || typeof scenes !== 'object') return false
+  let changed = false
+  for (const scene of Object.values(scenes)) {
+    if (!scene || typeof scene !== 'object' || !Object.hasOwn(scene, 'candidates')) continue
+    if (Array.isArray(scene.candidates) && scene.candidates.length === 0) continue
+    scene.candidates = []
+    changed = true
+  }
+  return changed
 }
 
 export function freshLearnCounts(): LearnCounts {
@@ -114,7 +131,7 @@ export function freshLearnCounts(): LearnCounts {
 }
 
 export function freshLearnState(): LearnState {
-  return { nextId: 1, scenes: {}, last: {}, received: {}, skipped: {} }
+  return { basis: 'message-text', nextId: 1, scenes: {}, last: {}, received: {}, skipped: {} }
 }
 
 function normalizeText(s: string): string {
@@ -142,7 +159,7 @@ function sceneOfKind(kind: string): 'group' | 'default' | null {
 
 function sceneOf(source: string, meta: Record<string, unknown>, senderKey: unknown): string {
   // 1) 真实事件：meta.target.kind
-  const target = meta.target
+  const target = meta.target ?? meta.conv
   if (target && typeof target === 'object') {
     const scene = sceneOfKind(String((target as Record<string, unknown>).kind ?? '').trim().toLowerCase())
     if (scene) return scene
@@ -163,7 +180,7 @@ function sceneOf(source: string, meta: Record<string, unknown>, senderKey: unkno
 }
 
 function extractGroupId(meta: Record<string, unknown>, senderKey: unknown): string | undefined {
-  const target = meta.target
+  const target = meta.target ?? meta.conv
   if (target && typeof target === 'object') {
     const id = (target as Record<string, unknown>).id
     if (typeof id === 'string' && id.trim()) return id.trim().slice(0, 24)
@@ -193,12 +210,14 @@ export function adaptEvent(
   if (!Number.isSafeInteger(cursor) || cursor < 0) return null
   const ts = Date.parse(String(event.ts ?? ''))
   if (!Number.isFinite(ts)) return null
-  const rawText = typeof event.text === 'string' ? event.text : ''
-  const text = source === 'qq-official' ? stripAtCodes(rawText) : normalizeText(rawText)
+  const rawText = chatText(event)
+  // QQ 的图片说明和文件名是渠道标记，不代表用户的句长与口气。
+  const text = ['qq-official', 'qqbot', 'qq'].includes(source)
+    ? stripAtCodes(rawText.replace(/\[(?:图片|视频|语音|文件|表情包|动画表情|表情\d*|reply)(?:[:：\s](?:[^\[\]]|\[[^\[\]]*\])*)?\]/gi, ' '))
+    : normalizeText(rawText)
   if (!text) return null
   const meta = event.meta && typeof event.meta === 'object' ? event.meta : {}
-  const sender = meta.sender && typeof meta.sender === 'object' ? meta.sender as Record<string, unknown> : {}
-  const id = sender.openid ?? meta.sender_id ?? meta.user_id ?? event.senderKey ?? source
+  const id = chatSpeaker(meta) || event.senderKey || source
   const speakerHash = createHash('sha1').update(String(id)).digest('hex').slice(0, 8)
   const scene = sceneOf(source, meta, event.senderKey)
   const groupId = scene === 'group' ? extractGroupId(meta, event.senderKey) : undefined
@@ -275,6 +294,7 @@ export function ingestMessages(
   messages: readonly LearnMessage[],
   opts: { timezone: string; now: number; sources: readonly string[]; speakerCap: number; bufferCap: number; keepDays?: number },
 ): void {
+  if (opts.bufferCap === 0) stripVoiceCandidates({ learn: state })
   const cutoff = dayKey(opts.now - (Math.max(7, opts.keepDays ?? 60) - 1) * 86_400_000, opts.timezone)
   for (const msg of messages) {
     bump(state.received, msg.source)
@@ -284,7 +304,10 @@ export function ingestMessages(
       continue
     }
     const hash = textHash(msg.text)
-    const prev = state.last[msg.speakerHash]
+    // 一个人在群里接梗和转头发私信是两段对话，不能视为连发或重复。
+    const lane = msg.scene === 'group' ? msg.groupId ?? '' : ''
+    const turnKey = textHash(JSON.stringify([msg.source, msg.scene, lane, msg.speakerHash]))
+    const prev = state.last[turnKey]
     if (prev && prev.hash === hash && msg.ts - prev.ts >= 0 && msg.ts - prev.ts < 600_000) {
       bump(state.skipped, msg.source)
       continue
@@ -307,13 +330,15 @@ export function ingestMessages(
         if (oldDay < cutoff) delete subScene.days[oldDay]
       }
     }
-    state.last[msg.speakerHash] = { hash, ts: msg.ts }
-    scene.candidates.push({
-      id: `c${state.nextId++}`,
-      cursor: msg.cursor, ts: msg.ts, scene: msg.scene,
-      speakerHash: msg.speakerHash, text: msg.text, source: msg.source, inbound: msg.inbound,
-    })
-    if (scene.candidates.length > opts.bufferCap) scene.candidates.splice(0, scene.candidates.length - opts.bufferCap)
+    state.last[turnKey] = { hash, ts: msg.ts }
+    if (opts.bufferCap > 0) {
+      scene.candidates.push({
+        id: `c${state.nextId++}`,
+        cursor: msg.cursor, ts: msg.ts, scene: msg.scene,
+        speakerHash: msg.speakerHash, text: msg.text, source: msg.source, inbound: msg.inbound,
+      })
+      if (scene.candidates.length > opts.bufferCap) scene.candidates.splice(0, scene.candidates.length - opts.bufferCap)
+    }
     // 只保留 keepDays 个本地日桶；过期数字不留在数据文件里。
     for (const oldDay of Object.keys(scene.days)) {
       if (oldDay >= cutoff) continue

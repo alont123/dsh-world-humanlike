@@ -12,7 +12,7 @@ import { FREQUENCY_WORDS, frequencyReport, formatFrequencyReport } from './frequ
 import { VOICE_DEFAULTS, type VoiceConfigSection } from './config.ts'
 import {
   adaptEvent, checkLearnGate, formatReviewLine, freshLearnCounts, freshLearnState, ingestMessages,
-  renderLearnLine, trimReviewLog,
+  renderLearnLine, stripVoiceCandidates, trimReviewLog,
   type LearnState,
 } from './learn.ts'
 
@@ -53,9 +53,10 @@ function freshData(): VoiceData {
 
 /** 老文件/坏字段容错：只收合法数字桶、候选与例句，文本一律来自可信本机文件。 */
 function sanitizeLearn(raw: {
-  scenes?: unknown; nextId?: unknown; received?: unknown; skipped?: unknown; last?: unknown
-}): LearnState {
+  scenes?: unknown; nextId?: unknown; received?: unknown; skipped?: unknown; last?: unknown; basis?: unknown
+}, bufferCap: number): LearnState {
   const out = freshLearnState()
+  const compatible = raw.basis === 'message-text'
   if (Number.isSafeInteger(raw.nextId) && Number(raw.nextId) > 0) out.nextId = Number(raw.nextId)
   const scenes = raw.scenes && typeof raw.scenes === 'object' && !Array.isArray(raw.scenes)
     ? raw.scenes as Record<string, unknown> : {}
@@ -85,8 +86,8 @@ function sanitizeLearn(raw: {
       }
       scene.days[day] = counts
     }
-    if (Array.isArray(s.candidates)) {
-      for (const c of s.candidates.slice(-MAX_BUFFER_CAP)) {
+    if (bufferCap > 0 && Array.isArray(s.candidates)) {
+      for (const c of s.candidates.slice(-bufferCap)) {
         if (!c || typeof c !== 'object') continue
         const x = c as Record<string, unknown>
         if (typeof x.id !== 'string' || typeof x.text !== 'string' || !Number.isSafeInteger(x.cursor)) continue
@@ -115,9 +116,15 @@ function sanitizeLearn(raw: {
     }
     const dayCounts = s.speakerDay && typeof s.speakerDay === 'object' ? s.speakerDay as Record<string, unknown> : {}
     for (const [capKey, n] of Object.entries(dayCounts)) if (typeof n === 'number' && Number.isFinite(n)) scene.speakerDay[capKey] = n
+    if (!compatible) {
+      // 老统计含渠道模板，沿用原版本重启时重新计数的行为。保留审核过的例句与人工样本。
+      scene.days = {}
+      scene.speakerDay = {}
+      scene.candidates = []
+    }
     out.scenes[key] = scene
   }
-  const last = raw.last && typeof raw.last === 'object' ? raw.last as Record<string, unknown> : {}
+  const last = compatible && raw.last && typeof raw.last === 'object' ? raw.last as Record<string, unknown> : {}
   for (const [speaker, value] of Object.entries(last)) {
     if (!value || typeof value !== 'object') continue
     const v = value as Record<string, unknown>
@@ -225,11 +232,24 @@ export class VoiceWorld implements World {
       ...opts.cfg,
       learn: { ...VOICE_DEFAULTS.learn, ...opts.cfg?.learn },
     }
-    this.load()
+    this.cfg.learn.bufferCap = Math.max(0, Math.min(MAX_BUFFER_CAP, this.cfg.learn.bufferCap))
+    this.load(false)
   }
 
-  private load(): void {
-    const raw = readJsonSafe<Partial<VoiceData>>(this.file, () => ({}), 'voice.json')
+  private load(persistCleanup = true): void {
+    let raw: Partial<VoiceData> = {}
+    if (persistCleanup) {
+      raw = readJsonSafe<Partial<VoiceData>>(this.file, () => ({}), 'voice.json') ?? {}
+    } else if (existsSync(this.file)) {
+      // 预览和事务回滚只读，连损坏的原文件也不能改名隔离。
+      try { raw = JSON.parse(readFileSync(this.file, 'utf8')) ?? {} }
+      catch { raw = {} }
+    }
+    // 构造预览只清内存副本。实际挂载或备份重载先清原文件，哪怕没有新消息也不留下待审原话。
+    if (this.cfg.learn.bufferCap === 0) {
+      const changed = stripVoiceCandidates(raw)
+      if (changed && persistCleanup) writeJsonAtomic(this.file, raw)
+    }
     const scenes: Record<string, VoiceScenePack> = {}
     if (raw.scenes && typeof raw.scenes === 'object' && !Array.isArray(raw.scenes)) {
       for (const [k, v] of Object.entries(raw.scenes).slice(0, MAX_SCENES)) {
@@ -244,12 +264,12 @@ export class VoiceWorld implements World {
     }
     // 不校验 version：version 1 的 samples 原样读回，缺 learn 段按空处理，未知字段忽略。
     const learn = raw.learn && typeof raw.learn === 'object' && raw.learn.scenes && typeof raw.learn.scenes === 'object'
-      ? sanitizeLearn(raw.learn)
+      ? sanitizeLearn(raw.learn, this.cfg.learn.bufferCap)
       : freshLearnState()
     this.data = { version: 2, scenes, learn }
   }
 
-  /** 唯一写入口：所有状态变更都经这里落盘，并发同步排队后不会互相覆盖。 */
+  /** 同步和编辑操作经这里落盘。加载时清理旧候选单独保留原文件中的扩展字段。 */
   private save(): void {
     writeJsonAtomic(this.file, this.data)
   }
@@ -266,10 +286,10 @@ export class VoiceWorld implements World {
     }
   }
 
-  reload(): void {
+  reload(options?: { readOnly?: boolean }): void {
     this.clearTimer()
     this.pending = false
-    this.load()
+    this.load(!options?.readOnly)
   }
 
   async start(host: WorldHost): Promise<void> {
@@ -299,7 +319,9 @@ export class VoiceWorld implements World {
     this.lastError = null
     this.clearTimer()
     if (this.data.learn) {
-      this.data.learn = { ...this.data.learn, nextId: 1, scenes: {}, last: {} }
+      // 日统计和审核过的例句继续沿用。清空临时上下文，保持编号单调递增。
+      this.data.learn.last = {}
+      for (const scene of Object.values(this.data.learn.scenes)) scene.candidates = []
     }
   }
 
@@ -367,7 +389,7 @@ export class VoiceWorld implements World {
           now: this.now(),
           sources,
           speakerCap: Math.max(1, this.cfg.learn.speakerCap),
-          bufferCap: Math.max(10, this.cfg.learn.bufferCap),
+          bufferCap: this.cfg.learn.bufferCap,
           keepDays: Math.max(7, Math.min(365, this.cfg.learn.keepDays)),
         })
       } catch {
@@ -387,6 +409,7 @@ export class VoiceWorld implements World {
 
   /** 把筛选后的候选整句收进例句卡；软门可由 force 豁免，硬门不可豁免。 */
   acceptCandidates(ids: readonly string[], force: boolean, requestedScene?: string): string {
+    if (this.cfg.learn.bufferCap === 0) return '当前仅统计口风，没有可收录的候选原话。'
     const learn = this.data.learn
     if (!learn) return '还没有自动攒下的候选，先开着学话等几条真人消息。'
     const sources = pipeList(this.cfg.learn.sources)
@@ -581,6 +604,7 @@ export class VoiceWorld implements World {
           return this.formatPack(scene)
         }
         if (action === 'candidates') {
+          if (this.cfg.learn.bufferCap === 0) return '当前仅统计口风，不保留候选原话。'
           // 只读：首行是软声明，真正的硬门在 learn 收录时再过一遍。默认只列 group。
           const pickScene = typeof args.scene === 'string' && args.scene.trim()
             ? args.scene.trim().slice(0, 20)
@@ -608,7 +632,7 @@ export class VoiceWorld implements World {
             return `已清掉「${scene}」的例句卡，原有的口风样本与统计保留。`
           }
           if (typeof args.scene === 'string' && args.scene.trim()) {
-            if (!this.data.scenes[scene]) return `没有找到场合「${scene}」。`
+            if (!this.data.scenes[scene] && !this.data.learn?.scenes[scene]) return `没有找到场合「${scene}」。`
             delete this.data.scenes[scene]
             if (this.data.learn) delete this.data.learn.scenes[scene]
             this.save()
@@ -703,6 +727,7 @@ export class VoiceWorld implements World {
     candidates.sort((a, b) => b.at - a.at)
     return {
       learnEnabled: this.cfg.learn.enabled,
+      statsOnly: this.cfg.learn.bufferCap === 0,
       cursor: this.learnSyncStatus().cursor,
       lastError: this.lastError,
       received: { ...(learn?.received ?? {}) },

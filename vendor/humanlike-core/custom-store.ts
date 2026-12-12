@@ -125,20 +125,26 @@ export class CustomStore {
     return true
   }
 
+  builtinActive(enabled: boolean, configCustomPrompt?: string): boolean {
+    if (!enabled || this.data.rpBoostMode === 'off') return false
+    return this.data.rpBoostMode !== 'replace' || !(this.data.customPrompt || configCustomPrompt?.trim())
+  }
+
   /** 按 rpBoostMode 合成最终的人味表达强化段（兼顾老用户原有记忆与规则）。 */
   renderRpBoost(builtinRpBoost: string, builtinEnabled: boolean, configCustomPrompt?: string): string {
     const userPrompt = this.data.customPrompt || String(configCustomPrompt ?? '').trim().slice(0, MAX_PROMPT_CHARS)
     const mode = this.data.rpBoostMode
+    const active = this.builtinActive(builtinEnabled, configCustomPrompt)
     if (mode === 'off') {
       return userPrompt ? `## 自定义人味提示词\n\n${userPrompt}` : ''
     }
     if (mode === 'replace') {
       if (userPrompt) return `## 自定义人味提示词（已替代默认 rpBoost）\n\n${userPrompt}`
-      return builtinEnabled ? builtinRpBoost : ''
+      return active ? builtinRpBoost : ''
     }
     // append
     const parts: string[] = []
-    if (builtinEnabled) parts.push(builtinRpBoost)
+    if (active) parts.push(builtinRpBoost)
     if (userPrompt) parts.push(`## 自定义补充提示词（优先兼顾你原有的记忆与规则）\n\n${userPrompt}`)
     return parts.join('\n\n')
   }

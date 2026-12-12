@@ -309,6 +309,13 @@ export class FeelingWorld implements World {
     this.flushTimer = setTimeout(() => this.flush(), 300);
   }
 
+  /** 人味本地适配。备份前同步情绪状态，不改变上游引擎的生命周期。 */
+  flushPending(): void {
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flush();
+    if (this.dirty) throw new Error('情绪状态未写入，已停止备份操作');
+  }
+
   private flush(): void {
     this.flushTimer = null;
     if (!this.dirty) return;

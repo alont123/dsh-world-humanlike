@@ -1,11 +1,10 @@
-import { readFileSync } from 'node:fs'
 import type { World } from 'cortico/core/types.ts'
 
 import {
   exportWorldBackup,
   importWorldBackup,
   listCorruptBackups,
-  recoverCorruptBackup,
+  recoverForStudio,
   type BackupContext,
 } from './backup.ts'
 import type { AgencyEngine } from './agency.ts'
@@ -25,12 +24,11 @@ import type { PulseWorld } from './modules/pulse/world.ts'
 import type { TogetherWorld } from './modules/together/world.ts'
 import type { VoiceWorld } from './modules/voice/world.ts'
 
-const APPROX_BYTES_PER_TOKEN = 2.2
+import type { PromptReport } from './prompt.ts'
 
 export interface StudioContext {
   cfg: HumanlikeConfigSection
   moduleDataDir: string
-  envPromptFile: string
   modules: ReadonlyArray<{ id: HumanlikeModuleName; world: World; label: string }>
   custom: CustomStore
   rhythm: RhythmScheduler
@@ -39,8 +37,7 @@ export interface StudioContext {
   aiClicheHits: () => number
   recentClicheHits: () => ClicheHitRecord[]
   clearRecentClicheHits: () => void
-  envPromptVars: () => Promise<Record<string, string>>
-  renderModuleSection: (id: HumanlikeModuleName, vars: Record<string, string>) => string
+  promptReport: () => Promise<PromptReport>
 }
 
 export { auditPromptHealth, PROMPT_TARGET_CHARS }
@@ -74,7 +71,7 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
     const lifeVars = lifeMod ? await lifeMod.envPromptVars() : {}
     return {
       preset: ctx.cfg.preset ?? 'custom',
-      rpBoostBuiltin: resolveRpBoost(ctx.cfg),
+      rpBoostBuiltin: ctx.custom.builtinActive(resolveRpBoost(ctx.cfg), ctx.cfg.customPrompt),
       compactTools: ctx.cfg.compactTools !== false,
       lifeProfile: ctx.cfg.life?.profile ?? 'default',
       lifeSummary: lifeVars['life.block'] ?? '',
@@ -85,36 +82,21 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
       voice: voiceMod?.studioSnapshot() ?? null,
       aiClicheHits: ctx.aiClicheHits(),
       recentClicheHits: ctx.recentClicheHits(),
-      agency: ctx.agency.snapshot(),
+      agency: { ...ctx.agency.snapshot(), interests: ctx.agency.interestCards() },
       sceneMode: ctx.agency.activeSceneMode(),
       rhythm: { ...ctx.rhythm.status(), auditTail: ctx.rhythm.auditTail(12) },
       custom: ctx.custom.get(),
     }
   }
   if (method === 'previewPrompt') {
-    const vars = await ctx.envPromptVars()
-    let tpl = readFileSync(ctx.envPromptFile, 'utf8')
-    for (const [k, val] of Object.entries(vars)) tpl = tpl.replaceAll(`{{${k}}}`, val)
-    const text = tpl.trim()
-    const bytes = Buffer.byteLength(text, 'utf8')
-    const breakdown: Array<{ label: string; bytes: number; approxTokens: number }> = []
-    const rpBytes = Buffer.byteLength(vars['humanlike.rpBoost'] ?? '', 'utf8')
-    if (rpBytes > 0) breakdown.push({ label: 'rpBoost / 自定义提示词', bytes: rpBytes, approxTokens: Math.round(rpBytes / APPROX_BYTES_PER_TOKEN) })
-    for (const mod of ctx.modules) {
-      const part = await mod.world.envPromptVars()
-      const sec = ctx.renderModuleSection(mod.id, part ?? {})
-      const b = Buffer.byteLength(sec, 'utf8')
-      if (b > 0) breakdown.push({ label: mod.label, bytes: b, approxTokens: Math.round(b / APPROX_BYTES_PER_TOKEN) })
-    }
-    const customSecs = ctx.custom.renderEnabledModules().join('\n\n')
-    const cBytes = Buffer.byteLength(customSecs, 'utf8')
-    if (cBytes > 0) breakdown.push({ label: '自定义模块', bytes: cBytes, approxTokens: Math.round(cBytes / APPROX_BYTES_PER_TOKEN) })
+    const { text, bytes, approxTokens, customSections, segments } = await ctx.promptReport()
+    const breakdown = segments.map(({ label, bytes, approxTokens }) => ({ label, bytes, approxTokens }))
     const warnings = auditPromptHealth({
       customPrompt: ctx.custom.get().customPrompt || String(ctx.cfg.customPrompt ?? ''),
-      customSections: customSecs,
+      customSections,
       enabledIds: ctx.modules.map((m) => m.id),
     })
-    return { text, bytes, approxTokens: Math.round(bytes / APPROX_BYTES_PER_TOKEN), breakdown, warnings }
+    return { text, bytes, approxTokens, breakdown, warnings }
   }
   if (method === 'saveCustomPrompt') {
     return ctx.custom.setPrompt({
@@ -217,7 +199,9 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
     if (!pulseMod) throw new Error('心境脉冲模块（pulse）未启用')
     return { message: pulseMod.deleteObsession(String(payload.id ?? '')) }
   }
+  const statsOnly = ctx.cfg.voice?.learn?.bufferCap === 0
   const backupCtx = (): BackupContext => ({
+    omitVoiceCandidates: statsOnly,
     moduleDataDir: ctx.moduleDataDir,
     feeling: feelingMod,
     entries: [
@@ -233,7 +217,9 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
       { key: 'rhythm', file: 'rhythm.json', target: ctx.rhythm },
     ],
   })
-  if (method === 'exportBackup') return exportWorldBackup(ctx.moduleDataDir)
+  if (method === 'exportBackup') {
+    return exportWorldBackup(ctx.moduleDataDir, backupCtx())
+  }
   if (method === 'importBackup') {
     try {
       const result = await importWorldBackup(backupCtx(), payload)
@@ -297,6 +283,7 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
     }
     if (action === 'syncNow') return { message: await voiceMod.flushLearnSync() }
     if (action === 'acceptCandidate') {
+      if (statsOnly) return { message: '当前仅统计口风，没有可收录的候选原话。' }
       const id = String(payload.id ?? '').trim()
       if (!id) throw new Error('请提供候选 ID')
       const scene = typeof payload.scene === 'string' && payload.scene.trim() ? payload.scene.trim() : undefined
@@ -310,6 +297,22 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
       return { message: voiceMod.dropCandidate(id) ? '已丢弃该候选句。' : '未找到对应候选句。' }
     }
     throw new Error('voiceAction 只支持 toggleLearn、syncNow、acceptCandidate、dropCandidate')
+  }
+  if (method === 'addInterest') {
+    if (typeof payload.topic !== 'string' || !payload.topic.trim()) throw new Error('请填想琢磨的话题。')
+    ctx.agency.addIdea(payload.topic, typeof payload.why === 'string' ? payload.why : undefined)
+    return { message: '记下了，有空再琢磨。' }
+  }
+  if (method === 'pauseInterest' || method === 'resumeInterest' || method === 'dropInterest') {
+    const id = String(payload.id ?? '')
+    if (!ctx.agency.interestCards().some(i => i.id === id)) throw new Error('这个话题已结束或过期。')
+    if (method === 'dropInterest') {
+      withConsent(method, id, () => ctx.agency.drop(id))
+      return { message: '已删除话题、进展和对应的待分享内容。' }
+    }
+    const pause = method === 'pauseInterest'
+    ctx.agency.pauseInterest(id, pause)
+    return { message: pause ? '已搁置一天。' : '已恢复，仍按原来的节奏继续。' }
   }
   if (method === 'removePreference') {
     const ok = ctx.agency.removePreference(String(payload.topic ?? ''))
@@ -332,6 +335,6 @@ export async function dispatchStudioRpc(ctx: StudioContext, method: string, args
     return { message: affinityMod.removeGroupRole(String(payload.groupId ?? ''), String(payload.member ?? '')) }
   }
   if (method === 'listCorrupt') return listCorruptBackups(ctx.moduleDataDir)
-  if (method === 'recoverCorrupt') return recoverCorruptBackup(backupCtx(), payload)
+  if (method === 'recoverCorrupt') return recoverForStudio(backupCtx(), payload)
   throw new Error(`人味养成台不支持方法：${method}`)
 }

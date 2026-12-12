@@ -1,9 +1,11 @@
+import { randomUUID } from 'node:crypto'
 /**
  * DSH 宿主桥接层：把 Cortico WorldHost（emit / log / store.range）无缝映射到 DSH Cordis 运行时。
  */
 
 function makeDshUserMessage(identity: string, text: string): Record<string, unknown> {
   return {
+    id: randomUUID(),
     role: 'user',
     source: { kind: 'humanlike', identity },
     content: [{ type: 'text', text }],
@@ -17,18 +19,17 @@ export interface DshLogger {
   debug?: (...args: unknown[]) => void
 }
 
-export interface DshSessionEventLike {
-  seq?: number
-  ts?: string | number
-  type?: string
+interface MessageLike {
+  id?: string
   role?: string
-  message?: {
-    role?: string
-    content?: string | Array<{ type?: string; text?: string }>
-    source?: { kind?: string; identity?: string }
-  }
-  content?: string | Array<{ type?: string; text?: string }>
-  text?: string
+  content?: readonly { type?: string; text?: string }[]
+  source?: { kind?: string }
+}
+export interface DshSessionEventLike {
+  seq: number
+  time: number
+  type: string
+  data: MessageLike & { message?: MessageLike; interrupted?: boolean; reason?: { kind?: string } }
 }
 
 export interface DshAgentLike {
@@ -36,8 +37,10 @@ export interface DshAgentLike {
   session: {
     id?: string
     header?: { origin?: string; delegationDepth?: number }
-    events?: readonly DshSessionEventLike[]
-    listEvents?: () => readonly DshSessionEventLike[]
+    seq: number
+    inheritedEventCount?: number
+    eventAt: (n: number) => DshSessionEventLike | undefined
+    surface?: { nodes: readonly number[] }
   }
   ctx: {
     fiber: { uid: number }
@@ -52,7 +55,11 @@ export interface DshContextLike {
   agents: {
     get: (id: string) => DshAgentLike | undefined
     list: () => DshAgentLike[]
-    turnBoundaryOf?: (session: unknown) => { openTurnStartSeq: number | null; lastStepStartSeq: number | null }
+    roots?: () => DshAgentLike[]
+    turnBoundaryOf?: (session: unknown) => {
+      openTurnStartSeq: number | null
+      lastStepStartSeq: number | null
+    }
   }
   sessions: {
     flush: (session: unknown) => Promise<boolean>
@@ -61,11 +68,17 @@ export interface DshContextLike {
     register: (def: unknown, opts?: unknown) => unknown
   }
   systemPrompt: {
+    context: (def: {
+      name: string
+      order: number
+      interpolate?: boolean
+      text: (ctx: { agent?: DshAgentLike; signal?: AbortSignal }) => string
+    }) => unknown
     section: (def: {
       name: string
       order: number
       interpolate?: boolean
-      text: string | ((ctx: { agent?: { id?: string } }) => string)
+      text: string | ((ctx: { agent?: DshAgentLike }) => string)
     }) => unknown
   }
   on: (event: string, listener: (...args: any[]) => void) => () => void
@@ -85,7 +98,8 @@ export interface EmittedWorldEvent {
 
 /** 负责把人味子模块发出的主动事件（搭话/到点提醒/空闲/每日回顾）安全投递到 DSH 会话。 */
 export class DshWakeQueue {
-  private pending: Array<{ event: EmittedWorldEvent; resolve: () => void; reject: (err: unknown) => void }> = []
+  private pending: Array<{ event: EmittedWorldEvent; resolve: () => void; reject: (err: unknown) => void }> =
+    []
   private timer: ReturnType<typeof setTimeout> | undefined
   private stopped = false
   private chain: Promise<void> = Promise.resolve()
@@ -99,7 +113,7 @@ export class DshWakeQueue {
   ) {}
 
   push(event: EmittedWorldEvent, mode: 'flush' | 'piggyback' | 'debounce' = 'flush'): Promise<void> {
-    if (this.stopped) return Promise.resolve()
+    if (this.stopped || !event.text?.trim()) return Promise.resolve()
     if (mode !== 'debounce' || this.isQuiet()) {
       return this.deliver([event], mode !== 'piggyback')
     }
@@ -109,7 +123,10 @@ export class DshWakeQueue {
         this.timer = setTimeout(() => {
           this.timer = undefined
           const batch = this.pending.splice(0)
-          this.deliver(batch.map((b) => b.event), true)
+          this.deliver(
+            batch.map((b) => b.event),
+            true,
+          )
             .then(() => batch.forEach((b) => b.resolve()))
             .catch((err) => batch.forEach((b) => b.reject(err)))
         }, this.debounceMs)
@@ -153,19 +170,78 @@ export class DshWakeQueue {
   }
 }
 
-/** 从 DSH Session 事件提取纯文本，供 mind.digest / life.reach / crossWorld 读取。 */
-export function extractTextFromSessionEvent(ev: DshSessionEventLike): string {
-  if (typeof ev.text === 'string' && ev.text.trim()) return ev.text.trim()
-  const content = ev.message?.content ?? ev.content
-  if (typeof content === 'string') return content.trim()
-  if (Array.isArray(content)) {
-    return content
-      .map((c) => (c && typeof c.text === 'string' ? c.text : ''))
-      .filter(Boolean)
-      .join('\n')
-      .trim()
+/** DSH 提交的可见文字。排除运行时上下文、插件、工具与中断的半句。 */
+export function visible(ev: DshSessionEventLike) {
+  const input = ev.type === 'user/message'
+  if (!input && ev.type !== 'assistant/message') return
+  const msg = input ? ev.data : ev.data?.message
+  if (!msg || (!input && ev.data.interrupted)) return
+  if (msg.role !== (input ? 'user' : 'assistant') || msg.source?.kind !== (input ? 'user' : 'model')) return
+  if (!Array.isArray(msg.content)) return
+  const text = msg.content
+    .filter((x) => x?.type === 'text' && typeof x.text === 'string')
+    .map((x) => x.text)
+    .join('\n')
+    .trim()
+  if (!text) return
+  return { input, text, id: msg.id }
+}
+export function envelope(ev: DshSessionEventLike, sessionId: string) {
+  const row = visible(ev)
+  if (!row || !Number.isSafeInteger(ev.seq) || ev.seq < 0 || !Number.isFinite(ev.time)) return
+  const ts = new Date(ev.time)
+  if (!Number.isFinite(ts.getTime())) return
+  return {
+    id: row.id ?? String(ev.seq),
+    cursor: ev.seq + 1,
+    ts: ts.toISOString(),
+    origin: row.input ? 'external' : 'internal',
+    source: 'dsh',
+    type: row.input ? 'message' : 'dsh.reply',
+    senderKey: 'dsh:c2c:' + sessionId,
+    text: row.text,
+    meta: {
+      sessionId,
+      target: { kind: 'c2c' },
+      senderId: row.input ? sessionId : 'assistant',
+      direction: row.input ? 'inbound' : 'outbound',
+    },
   }
-  return ''
+}
+type Query = {
+  origin?: string
+  fromTs?: string
+  toTs?: string
+  fromCursor?: number
+  toCursor?: number
+  limit?: number
+  senderKey?: string
+  source?: string
+  type?: string
+}
+export function range(session: DshAgentLike['session'], id: string, query: Query = {}) {
+  if ((query.source && query.source !== 'dsh') || (query.senderKey && query.senderKey !== 'dsh:c2c:' + id))
+    return []
+  const a = query.fromTs ? Date.parse(query.fromTs) : -Infinity,
+    b = query.toTs ? Date.parse(query.toTs) : Infinity
+  const lo = Math.max(0, session.inheritedEventCount ?? 0, (query.fromCursor ?? 1) - 1)
+  const hi = Math.min(session.seq, query.toCursor ?? session.seq)
+  if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || hi <= lo) return []
+  const out = []
+  // DSH 的 seq 从 0 开始，Cortico 的 cursor 从 1 开始，区间两端均包含。
+  const present = session.surface?.nodes
+  const ids = present ? new Set(present) : undefined
+  for (let i = hi - 1; i >= lo; i--) {
+    if (ids && !ids.has(i)) continue
+    const ev = session.eventAt(i)
+    if (!ev || ev.time < a || ev.time > b) continue
+    const row = envelope(ev, id)
+    if (!row || (query.origin && query.origin !== row.origin) || (query.type && query.type !== row.type))
+      continue
+    out.push(row)
+    if (query.limit && query.limit > 0 && out.length >= query.limit) break
+  }
+  return out.reverse()
 }
 
 /** 构造与 Cortico WorldHost 兼容的 DSH 宿主适配对象。 */
@@ -199,50 +275,32 @@ export function createDshWorldHost(opts: {
   return {
     log: logger,
     emit: (event: EmittedWorldEvent) => {
-      const delivery = event.delivery ?? (event.origin === 'internal' && event.type.endsWith('.started') ? 'piggyback' : 'flush')
+      const delivery =
+        event.delivery ??
+        (event.origin === 'internal' && event.type.endsWith('.started') ? 'piggyback' : 'flush')
       void wakeQueue.push(event, delivery).catch((err) => {
         logger.warn(`投递事件 ${event.type} 失败：${String(err)}`)
       })
       onRefreshPrompt()
     },
     store: {
-      range: async (query?: { origin?: string; fromTs?: string; toTs?: string; limit?: number }) => {
+      latestCursor: () => currentAgent()?.session.seq ?? 0,
+      range: (query?: Query) => {
         const agent = currentAgent()
-        if (!agent) return []
-        const raw = typeof agent.session.listEvents === 'function'
-          ? agent.session.listEvents()
-          : (agent.session.events ?? [])
-        const fromMs = query?.fromTs ? Date.parse(query.fromTs) : 0
-        const toMs = query?.toTs ? Date.parse(query.toTs) : Number.POSITIVE_INFINITY
-        const out: Array<Record<string, unknown>> = []
-        for (const ev of raw) {
-          const text = extractTextFromSessionEvent(ev)
-          if (!text) continue
-          const role = ev.message?.role ?? ev.role
-          const isExternal = role === 'user' && ev.message?.source?.kind !== 'humanlike'
-          if (query?.origin === 'external' && !isExternal) continue
-          if (query?.origin === 'internal' && isExternal) continue
-          const tsIso = typeof ev.ts === 'number'
-            ? new Date(ev.ts).toISOString()
-            : typeof ev.ts === 'string' && ev.ts
-              ? ev.ts
-              : new Date().toISOString()
-          const tsMs = Date.parse(tsIso)
-          if (Number.isFinite(fromMs) && tsMs < fromMs) continue
-          if (Number.isFinite(toMs) && tsMs > toMs) continue
-          out.push({
-            id: String(ev.seq ?? out.length),
-            ts: tsIso,
-            origin: isExternal ? 'external' : 'internal',
-            source: ev.message?.source?.kind ?? 'dsh',
-            type: isExternal ? 'message' : 'dsh.event',
-            senderKey: `dsh:c2c:${sessionId}`,
-            text,
-            meta: { sessionId },
-          })
-        }
-        return query?.limit && query.limit > 0 ? out.slice(-query.limit) : out
+        return agent ? range(agent.session, sessionId, query) : []
       },
+    },
+    pushEvent: async (event: EmittedWorldEvent, options?: { trigger?: string }) => {
+      const trigger = options?.trigger
+      const mode = trigger === 'piggyback' || trigger === 'debounce' ? trigger : 'flush'
+      await wakeQueue.push(event, mode)
+      onRefreshPrompt()
+      return event
+    },
+    pushDeferred: async (event: EmittedWorldEvent) => {
+      await wakeQueue.push(event, 'piggyback')
+      onRefreshPrompt()
+      return event
     },
   }
 }

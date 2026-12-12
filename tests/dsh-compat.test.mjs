@@ -10,6 +10,7 @@ function createMockDshHost() {
   const listeners = new Map()
   const tools = []
   const sections = []
+  const contexts = []
   const effects = []
   const agents = new Map()
 
@@ -36,6 +37,10 @@ function createMockDshHost() {
         },
       },
       systemPrompt: {
+        context(def) {
+          contexts.push(def)
+          return () => contexts.splice(contexts.indexOf(def), 1)
+        },
         section: (def) => {
           sections.push(def)
           return () => {
@@ -78,7 +83,11 @@ function createMockDshHost() {
       session: {
         id,
         header: { origin: opts.origin ?? 'user', delegationDepth: opts.delegationDepth ?? 0 },
+        seq: (opts.events ?? []).length,
         events: opts.events ?? [],
+        eventAt(i) {
+          return this.events[i]
+        },
       },
       ctx: makeCtx(10 + agents.size),
       steer: (m) => steered.push(m),
@@ -90,24 +99,23 @@ function createMockDshHost() {
     return agent
   }
 
-  const emitEvent = (event, payload) => {
-    for (const fn of listeners.get(event) ?? []) fn(payload)
-  }
+  const emitEvent = async (event, ...args) =>
+    Promise.all([...(listeners.get(event) ?? [])].map((f) => f(...args)))
 
   const disposeAll = async () => {
     for (const d of [...effects].reverse()) await d?.()
   }
 
-  return { rootCtx, addAgent, emitEvent, tools, sections, disposeAll }
+  return { rootCtx, addAgent, emitEvent, tools, sections, contexts, disposeAll }
 }
 
 test('DSH 插件导出符合 Cordis 契约且 Config Schema 校验通过', () => {
   assert.equal(plugin.name, 'humanlike')
   assert.deepEqual([...plugin.inject], ['agents', 'tools', 'systemPrompt', 'sessions'])
   assert.equal(typeof plugin.apply, 'function')
-  const parsed = plugin.Config({ bindings: [{ id: 'xiaoshen', sessionId: 'sess-1' }] })
+  const parsed = plugin.Config({ bindings: [{ id: 'demo', sessionId: 'sess-1' }] })
   assert.equal(parsed.wakeDebounceMs, 1500)
-  assert.equal(parsed.bindings[0].id, 'xiaoshen')
+  assert.equal(parsed.bindings[0].id, 'demo')
   assert.equal(parsed.bindings[0].timezone, 'Asia/Shanghai')
 })
 
@@ -123,8 +131,9 @@ test('DSH 全功能挂载：10 大子模块工具、JSON Schema 兼容、动态�
       wakeDebounceMs: 50,
       bindings: [
         {
-          id: 'xiaoshen',
+          id: 'demo',
           sessionId: 'sess-main',
+          enableStudioTool: true,
           enabled: true,
           timezone: 'Asia/Shanghai',
           humanlike: {
@@ -179,7 +188,7 @@ test('DSH 全功能挂载：10 大子模块工具、JSON Schema 兼容、动态�
     // 动态前缀段已渲染且仅对绑定会话生效
     const sec = host.sections.find((s) => s.name === 'world:humanlike')
     assert.ok(sec)
-    const promptText = sec.text({ agent })
+    const promptText = sec.text({ agent }) + host.contexts[0].text({ agent })
     assert.ok(promptText.length > 100)
     assert.equal(sec.text({ agent: subagent }), '')
 
@@ -191,22 +200,156 @@ test('DSH 全功能挂载：10 大子模块工具、JSON Schema 兼容、动态�
     assert.equal(doc.modules.feeling, true)
     assert.ok(doc.prefix.bytes > 0)
 
-    // 执行 humanlike_studio 写入群角色 & 验证 AI 腔哨兵通过 agent/session 捕获
+    // 执行 humanlike_studio 写入群角色 & 验证真实 session/event 的嵌套消息
     const studio = host.tools.find((t) => t.def.name === 'humanlike_studio')
     await studio.def.execute(
       { method: 'upsertGroupRole', payload: { groupId: '10001', member: '小王', label: '接梗王' } },
       { agent },
     )
-    host.emitEvent('agent/session', {
-      agent,
-      event: { role: 'assistant', text: '希望对你有帮助，有任何问题随时告诉我。' },
+    const reply = {
+      role: 'assistant',
+      source: { kind: 'model' },
+      content: [
+        { type: 'reasoning', text: '我会稳稳地接住你的情绪' },
+        { type: 'text', text: '希望对你有帮助，有任何问题随时告诉我。' },
+      ],
+    }
+    const event = {
+      seq: 1,
+      type: 'assistant/message',
+      time: Date.now(),
+      data: { turn: 1, step: 1, message: reply },
+    }
+    await host.emitEvent('session/event', subagent.session, event)
+    await host.emitEvent('session/event', agent.session, {
+      ...event,
+      seq: 0,
+      data: { message: reply, interrupted: true },
     })
+    await host.emitEvent('session/event', agent.session, event)
+    await host.emitEvent('session/event', agent.session, event)
+    const decision = { kind: 'enter', messages: [] }
+    const [result] = await host.emitEvent(
+      'agent/pre-step',
+      { agent, signal: new AbortController().signal },
+      async () => decision,
+    )
+    assert.equal(result, decision)
+    assert.match(host.contexts[0].text({ agent }), /有具体想法就从那里开口/)
+    assert.equal(host.contexts[0].text({ agent: subagent }), '')
+    await studio.def.execute(
+      { method: 'addInterest', payload: { topic: '试试蓝色丝带', why: '喜欢这个颜色' } },
+      { agent },
+    )
     const overview = await studio.def.execute({ method: 'overview' }, { agent })
     assert.equal(overview.affinity.groups.find((g) => g.id === '10001')?.roles['小王'], '接梗王')
-    assert.ok(overview.aiClicheHits >= 1)
+    assert.equal(overview.aiClicheHits, 1)
+    assert.ok(!JSON.stringify(overview.recentClicheHits).includes('稳稳地接住'))
+    const current = overview.agency.interests[0]
+    assert.equal(current.topic, '试试蓝色丝带')
+    await studio.def.execute({ method: 'pauseInterest', payload: { id: current.id } }, { agent })
+    await studio.def.execute({ method: 'resumeInterest', payload: { id: current.id } }, { agent })
+    await assert.rejects(
+      () => studio.def.execute({ method: 'overview' }, { agent: { id: agent.id } }),
+      /身份/,
+    )
+    const reject = { kind: 'reject' }
+    assert.equal((await host.emitEvent('agent/pre-step', { agent }, async () => reject))[0], reject)
     assert.ok(overview.recentClicheHits.some((h) => h.kind === '对称套路/客服词'))
   } finally {
     await host.disposeAll()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function msg(text, kind = 'user') {
+  return { role: 'user', source: { kind }, content: [{ type: 'text', text }] }
+}
+function bot(text) {
+  return {
+    seq: 0,
+    type: 'assistant/message',
+    time: Date.now(),
+    data: { message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text }] } },
+  }
+}
+test('未绑定时不建档，不注册工具，近期可见的套话仅提醒下一轮', async () => {
+  const h = createMockDshHost()
+  try {
+    const a = h.addAgent('a', { events: [bot('我会稳稳地接住你。')] })
+    const other = h.addAgent('b')
+    const sub = h.addAgent('c', { origin: 'subagent', events: [bot('我会稳稳地接住你。')] })
+    await plugin.apply(h.rootCtx, plugin.Config({}))
+    assert.equal(h.tools.length, 0)
+    assert.equal(h.sections.length, 0)
+    const signal = new AbortController().signal,
+      hint = (agent) => h.contexts[0].text({ agent, signal })
+    const step = async (agent, m) => {
+      const d = { kind: 'enter', messages: [m] }
+      let n = 0
+      const got = await h.emitEvent('agent/pre-step', { agent, signal }, async () => {
+        n++
+        return d
+      })
+      assert.equal(got[0], d)
+      assert.equal(n, 1)
+    }
+    await step(a, msg('早安'))
+    assert.match(hint(a), /有具体想法/)
+    assert.equal(hint(other), '')
+    await step(sub, msg('早安'))
+    assert.equal(hint(sub), '')
+    await step(a, msg('不要紧', 'runtime-context'))
+    assert.equal(hint(a), '')
+    a.session.events[0].data.interrupted = true
+    await step(a, msg('在吗'))
+    assert.equal(hint(a), '')
+    a.session.events[0] = bot('好呀')
+    await step(a, msg('在吗'))
+    assert.equal(hint(a), '')
+  } finally {
+    await h.disposeAll()
+  }
+})
+test('重复绑定、越界目录与空编号会被拒绝', async () => {
+  for (const bindings of [
+    [{ id: '.', sessionId: 'a' }],
+    [{ id: '../bad', sessionId: 'a' }],
+    [{ id: 'foo', sessionId: ' ' }],
+    [
+      { id: 'a', sessionId: 'b' },
+      { id: 'c', sessionId: 'b' },
+    ],
+    [
+      { id: 'a', sessionId: 'b' },
+      { id: 'a', sessionId: 'c' },
+    ],
+  ]) {
+    const h = createMockDshHost()
+    await assert.rejects(plugin.apply(h.rootCtx, { bindings }))
+    await h.disposeAll()
+  }
+})
+test('显式关闭与空绑定不创建档案', async () => {
+  const h = createMockDshHost()
+  await plugin.apply(h.rootCtx, plugin.Config({ styleWhenUnbound: false }))
+  assert.equal(h.contexts.length, 0)
+  assert.equal(h.tools.length, 0)
+  await h.disposeAll()
+})
+test('未选管理工具时无法通过模型读写养成台', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-light-'))
+  const h = createMockDshHost()
+  try {
+    h.addAgent('a')
+    await plugin.apply(
+      h.rootCtx,
+      plugin.Config({ dataDir: dir, bindings: [{ id: 'x', sessionId: 'a', silentMode: true }] }),
+    )
+    assert.ok(h.tools.length > 0)
+    assert.ok(!h.tools.find((t) => t.def.name === 'humanlike_studio'))
+  } finally {
+    await h.disposeAll()
     rmSync(dir, { recursive: true, force: true })
   }
 })

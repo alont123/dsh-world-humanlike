@@ -33,6 +33,7 @@ export interface DshHumanlikePluginConfig {
   /** 主动唤醒事件防抖毫秒数（默认 1500ms）。 */
   wakeDebounceMs: number
   /** 多娃会话绑定列表（每只娃独立数据目录、独立状态、互不串味）。 */
+  styleWhenUnbound?: boolean
   bindings: HumanlikeBinding[]
 }
 
@@ -43,13 +44,18 @@ const BindingSchema = Schema.object({
   paused: Schema.boolean().default(false).description('暂停主动提醒/搭话'),
   silentMode: Schema.boolean().default(false).description('静默模式（仅随下次对话捎带，不主动唤醒）'),
   timezone: Schema.string().default('Asia/Shanghai').description('时区'),
-  enableStudioTool: Schema.boolean().default(true).description('暴露 humanlike_studio 管理工具（备份/偏好/角色/自定义模块）'),
+  enableStudioTool: Schema.boolean()
+    .default(false)
+    .description('暴露 humanlike_studio 管理工具（备份/偏好/角色/自定义模块）'),
   humanlike: Schema.any().description('人味 World 完整配置（支持全部 10 大子模块与预设）'),
 })
 
 export const Config: Schema<DshHumanlikePluginConfig> = Schema.object({
   dataDir: Schema.string().description('自定义数据根目录（默认 ~/.dsh/worlds/humanlike）'),
   wakeDebounceMs: Schema.natural().default(1500).description('主动事件合并防抖时间（毫秒）'),
+  styleWhenUnbound: Schema.boolean()
+    .default(true)
+    .description('没有绑定时，只根据上一轮的说话习惯补一句提醒，不写档案'),
   bindings: Schema.array(BindingSchema).default([]).description('养娃会话绑定列表'),
 })
 
@@ -75,7 +81,11 @@ export function resolveBindingHumanlikeConfig(binding: HumanlikeBinding): Humanl
     learn: { ...HUMANLIKE_DEFAULTS.learn, ...(user.learn ?? {}) },
     clock: { ...HUMANLIKE_DEFAULTS.clock, ...(user.clock ?? {}) },
     real: { ...HUMANLIKE_DEFAULTS.real, ...(user.real ?? {}) },
-    voice: { ...HUMANLIKE_DEFAULTS.voice, ...(user.voice ?? {}) },
+    voice: {
+      ...HUMANLIKE_DEFAULTS.voice,
+      ...(user.voice ?? {}),
+      learn: { ...HUMANLIKE_DEFAULTS.voice.learn, ...(user.voice?.learn ?? {}) },
+    },
     feeling: { ...HUMANLIKE_DEFAULTS.feeling, ...(user.feeling ?? {}) },
   }
 }
@@ -87,8 +97,9 @@ export function validateBindings(bindings: readonly HumanlikeBinding[]): void {
   for (const b of bindings) {
     const id = String(b.id ?? '').trim()
     const sid = String(b.sessionId ?? '').trim()
-    if (!id || /[/\\]|\.\./.test(id)) throw new Error(`人味绑定 id 无效：${id}`)
-    if (!sid) throw new Error(`人味绑定 ${id} 缺少 sessionId`)
+    if (!id || id !== b.id || id === '.' || id.length > 96 || /[\x00-\x1f/\\:]|\.\./.test(id))
+      throw new Error(`人味绑定 id 无效：${id}`)
+    if (!sid || sid !== b.sessionId) throw new Error(`人味绑定 ${id} 缺少 sessionId`)
     if (ids.has(id)) throw new Error(`人味绑定 id 重复：${id}`)
     if (b.enabled !== false && sessions.has(sid)) throw new Error(`同一 DSH 会话不能重复绑定多份人味：${sid}`)
     ids.add(id)
@@ -139,7 +150,7 @@ export function validateToolParams(
   const obj = value as Record<string, unknown>
   const required = Array.isArray(rawSchema.required) ? (rawSchema.required as string[]) : []
   for (const req of required) {
-    if (obj[req] === undefined) throw new Error(`缺少必填参数：${req}`)
+    if (!Object.hasOwn(obj, req) || obj[req] === undefined) throw new Error(`缺少必填参数：${req}`)
   }
   const props = (rawSchema.properties ?? {}) as Record<string, Record<string, unknown>>
   for (const [k, propSchema] of Object.entries(props)) {
@@ -150,7 +161,8 @@ export function validateToolParams(
     }
     if (propSchema.type === 'string' && typeof val !== 'string') throw new Error(`参数 ${k} 须为字符串`)
     if (propSchema.type === 'boolean' && typeof val !== 'boolean') throw new Error(`参数 ${k} 须为布尔值`)
-    if (propSchema.type === 'number' && (typeof val !== 'number' || !Number.isFinite(val))) throw new Error(`参数 ${k} 须为数字`)
+    if (propSchema.type === 'number' && (typeof val !== 'number' || !Number.isFinite(val)))
+      throw new Error(`参数 ${k} 须为数字`)
     if (propSchema.type === 'integer' && (typeof val !== 'number' || !Number.isSafeInteger(val))) {
       throw new Error(`参数 ${k} 须为安全整数`)
     }
@@ -160,10 +172,18 @@ export function validateToolParams(
     if (typeof propSchema.maximum === 'number' && typeof val === 'number' && val > propSchema.maximum) {
       throw new Error(`参数 ${k} 不能大于 ${propSchema.maximum}`)
     }
-    if (typeof propSchema.minLength === 'number' && typeof val === 'string' && val.length < propSchema.minLength) {
+    if (
+      typeof propSchema.minLength === 'number' &&
+      typeof val === 'string' &&
+      val.length < propSchema.minLength
+    ) {
       throw new Error(`参数 ${k} 长度不能少于 ${propSchema.minLength}`)
     }
-    if (typeof propSchema.maxLength === 'number' && typeof val === 'string' && val.length > propSchema.maxLength) {
+    if (
+      typeof propSchema.maxLength === 'number' &&
+      typeof val === 'string' &&
+      val.length > propSchema.maxLength
+    ) {
       throw new Error(`参数 ${k} 长度不能超过 ${propSchema.maxLength}`)
     }
   }

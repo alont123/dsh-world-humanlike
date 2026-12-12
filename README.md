@@ -1,70 +1,59 @@
-# dsh-world-humanlike
+# 人味 · DeepSeek Harness
 
-DeepSeek Harness（**DSH**）全功能「人味」养娃扩展 —— 完整移植并适配 [`cortico-world-humanlike-alont1@0.9.2`](https://github.com/alont123/cortico-world-humanlike-alont1)，**无需安装 Cortico**，单包即可在 DSH 里养出有作息、有情绪、会惦记、会主动找你、有自主好奇心且去 AI 味的专属娃。
+朋友说“又下雨了”，角色上轮还在说“我会稳稳地接住你的情绪”。人味会在下一轮给一句短提示，提醒它从眼前那件事开口。至于想抱怨湿掉的鞋，还是想去听雨，留给角色自己。
 
-## 全功能清单（零阉割）
+## 先聊起来
 
-- **10 大子模块全部保留、自由开关**：
-  - 默认开启：`affinity`（交情/好感/群画风/群角色网）、`life`（作息与动机驱动主动找你）、`together`（共同经历与悬着话头）、`mind`（自己惦记的事/定时提醒/空闲时间）、`pulse`（心境/精力节律/重要日子本）、`feeling`（内在情绪 8 轴与联动桥接）。
-  - 按需开启：`learn`（联网学梗与口语笔记）、`voice`（口风参照与自动学话）、`clock`（时间感）、`real`（只读本机观察）。
-- **自主性与去 AI 味全链路**：
-  - `humanlike_agency`（念头本 / 待分享口袋 / 6 小时防复读 / 长期偏好蒸馏自动过滤临时报错词 / 12h 跨渠道足迹 / 隔夜情绪余温）。
-  - `humanlike_feedback`（统一节律闸门 + 婉拒退避）。
-  - `humanlike_doctor`（健康自检 + 最终模板前缀字节/token 精确统计）。
-  - `OutputHygiene`（实时捕获 AI 腔、工具回执念说明书、连续反问与长文弱信号叠加）。
-  - `humanlike_studio`（DSH 专用管理工具：预览 600 字前缀体检、编辑自定义提示词/模块、增删偏好/足迹/群角色、一键导出/恢复 11 份状态备份）。
-  - 内置 `skills/humanizer/SKILL.md` 去 AI 味按需技能。
-- **DSH 深度兼容与多娃隔离**：
-  - 兼容 DSH `0.2.2-rc.1`（`>=0.2.2-rc.1 <0.3.0`）与 `@deepseek-ai/cordis` `^4.1.0`。
-  - 按 `sessionId` 一娃一目录（默认 `~/.dsh/worlds/humanlike/<id>/`），多只娃互不串记忆、互不串情绪；自动拦截子会话（`subagent`）避免误挂。
-  - 自动剥离部分模型不支持的 JSON Schema 关键字并在执行层补齐严格校验。
+在已经装好 DeepSeek Harness（DSH）的终端运行。下面以 `web` 配置为例，系统有多个配置时，选平时聊天用的那个。
 
-## 安装与配置
-
-1. 在 DSH profile（如 `~/.dsh/profiles/web`）中安装成品包：
-
-```bash
-npm i dsh-world-humanlike
-# 或安装本地 tgz：
-npm i /path/to/dsh-world-humanlike-0.1.0.tgz
+```sh
+dsh plugin --profile web add dsh-world-humanlike
 ```
 
-2. 在 profile 的 `cordis.patch.yml` 中为你的养娃会话添加绑定：
+安装后重启对应的 DSH 服务。运行 `dsh web --dump-config` 查看生效的插件。直接用 Web 聊天就能体验，沿用 DSH 中选好的模型和 API。 配置里应出现 `id: humanlike`。
+
+- **轻量模式**随安装生效。没有绑定时，取当前主会话最近 20 分钟内上一轮可见的模型文本。遇到典型客服腔、网文旁白或套话时，给当前请求一句固定的语感提示。普通对话可能完全没有提示。
+- 轻量模式不建人味档案，不提供工具，也不额外请求模型。DSH 原有的历史记录与模型服务设置保持不变。要停用它，可配置 `styleWhenUnbound: false`。
+- **长期档案**适合想让角色记住兴趣、关系和日常的用户。按主会话绑定，允许角色使用人味工具。配置了任何绑定后，未绑定会话不再加载轻量模式。
+
+## 给一个会话开长期档案
+
+想改配置时，先备份 `$DSH_HOME/profiles/web/cordis.patch.yml`（默认在 `$HOME/.dsh/profiles/web/`）。空文件里的 `[]` 可以替换成下面这段。已有配置时把条目合进原来的顶层数组，已有同名 `id` 时只改对应条目。用 `dsh web --dump-config` 检查，再重启服务。
 
 ```yaml
-- insert:
-    - id: humanlike
-      name: dsh-world-humanlike
-      config:
-        wakeDebounceMs: 1500
-        bindings:
-          - id: xiaoshen
-            sessionId: "你的DSH主会话ID"
-            enabled: true
-            timezone: "Asia/Shanghai"
-            silentMode: false
-            humanlike:
-              rpBoost: false
-              compactTools: true
-              modules:
-                affinity: true
-                life: true
-                together: true
-                mind: true
-                pulse: true
-                feeling: true
-                learn: true
-                voice: false
-                clock: false
-                real: false
+- id: humanlike
+  config:
+    bindings:
+      - id: friend
+        sessionId: "换成目标 DSH 主会话的 ID"
+        silentMode: true
+        enableStudioTool: false
 ```
 
-3. 重启 DSH 即可生效。
+`id` 是本地档案名，长期使用请保持不变。`sessionId` 是 DSH 的会话标识。角色名、QQ 号和群号都不能代替它。每份档案只绑定一个主会话，子代理不继承。档案默认在 `$DSH_HOME/worlds/humanlike/<id>/humanlike/`，也可以用 `config.dataDir` 改档案根目录。迁移时先停服，备份整个根目录与配置。
 
-## 开发与测试
+| 想做的事 | 对应设置 |
+| --- | --- |
+| 聊天时顺便看提醒 | 在绑定中设 `silentMode: true`。省略时默认允许主动唤醒，可能消耗模型额度 |
+| 临时暂停主动搭话 | `paused: true`。彻底停用这份绑定可设 `enabled: false` |
+| 管理兴趣手记 | 只在可信会话中显式启用 `enableStudioTool: true`，可让角色通过 `humanlike_studio` 新增、暂停、恢复或移除兴趣 |
+| 自选模块 | 在绑定中设 `humanlike.preset: custom`，按需设置 `humanlike.modules`。可选 `companion`、`group`、`strong_model` 等预设 |
+| 体验口风参照 | 在 `custom` 下开启 `humanlike.modules.voice`。自动学习需另开 `humanlike.voice.learn.enabled`，学习可能在本地暂存原句，可用 `humanlike.voice.learn.bufferCap: 0` 关闭原句缓冲 |
 
-```bash
-npm install
-npm test
-npm pack
-```
+长期档案会写入本地数据，启用的模块可将相关摘要带给你选择的模型。管理工具还可读写自定义提示、关系、足迹并导入导出备份，因此默认关闭。**从 0.1.x 升级**时请特别检查此开关，以及之前未绑定的会话是否要保留轻量模式。DSH 版使用原生配置和工具，不带 Cortico 的网页养成台。
+
+## 搭配会意
+
+人味关心说话的口气，[会意](https://github.com/alont123/dsh-world-huiyi-alont1)关心这句话放在上下文里是什么意思。两个插件可以独立使用。想同时安装可以运行 `dsh plugin --profile web add dsh-world-humanlike dsh-world-huiyi-alont1`。
+
+卸载时先移走自己的 `id: humanlike` 配置条目，再运行 `dsh plugin --profile web remove dsh-world-humanlike` 并重启。卸载不会主动清理长期档案。
+
+## 开发与验证
+
+使用 Node.js 24 运行 `npm ci`、`npm test`、`npm pack --dry-run`。插件构建目标为 Node 22，运行完整 DSH 时遵循宿主的 Node 版本要求。
+
+在 DSH 0.2.2-rc.1、0.2.2-rc.5 的真实会话、工具、系统提示与 agent loop 上做过联测。测试使用固定回复的离线模型，覆盖同装、三会话隔离、卸载后继续对话。这里验证的是接入行为，具体聊天效果也取决于模型、角色设定和历史。
+
+核心同步自 [Cortico 人味 0.9.7](https://www.npmjs.com/package/cortico-world-humanlike-alont1/v/0.9.7)。本仓库保留单会话的 DSH 适配。第三方组件的许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+[人味 GitHub](https://github.com/alont123/dsh-world-humanlike) · [人味 npm](https://www.npmjs.com/package/dsh-world-humanlike) · [会意 GitHub](https://github.com/alont123/dsh-world-huiyi-alont1) · [会意 npm](https://www.npmjs.com/package/dsh-world-huiyi-alont1)

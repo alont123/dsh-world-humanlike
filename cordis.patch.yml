@@ -2,4 +2,5 @@
     - id: humanlike
       name: dsh-world-humanlike
       config:
+        styleWhenUnbound: true
         bindings: []

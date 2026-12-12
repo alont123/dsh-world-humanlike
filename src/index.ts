@@ -1,10 +1,5 @@
-/**
- * dsh-world-humanlike — DeepSeek Harness（DSH）全功能人味养娃扩展。
- *
- * 完整复用 cortico-world-humanlike-alont1@0.9.2 的全部 10 大子模块、自主念头引擎、
- * 统一节律闸门、AI 腔哨兵（含长文弱信号轻自检）、自定义模块 scope 真裁剪与 600 字前缀体检，
- * 通过 Cordis 插件契约按 sessionId 隔离挂载，支持一机养多娃、互不串味。
- */
+/** 人味 · DSH。每个主会话单独挂载，通用核心同步至 0.9.7。 */
+import { detectAiCliche } from '../vendor/humanlike-core/hygiene.ts'
 import { readFileSync } from 'node:fs'
 import { lstat, mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -20,7 +15,8 @@ import { HumanlikeWorld } from '../vendor/humanlike-core/world.ts'
 import {
   createDshWorldHost,
   DshWakeQueue,
-  extractTextFromSessionEvent,
+  envelope,
+  visible,
   type DshAgentLike,
   type DshContextLike,
   type DshSessionEventLike,
@@ -50,6 +46,10 @@ const STUDIO_TOOL_SCHEMA: Record<string, unknown> = {
       enum: [
         'overview',
         'previewPrompt',
+        'addInterest',
+        'pauseInterest',
+        'resumeInterest',
+        'dropInterest',
         'saveCustomPrompt',
         'upsertCustomModule',
         'toggleCustomModule',
@@ -68,7 +68,8 @@ const STUDIO_TOOL_SCHEMA: Record<string, unknown> = {
     },
     payload: {
       type: 'object',
-      description: '对应操作的参数对象（如 { topic } / { groupId, member, label } / { rpBoostMode, customPrompt }）。',
+      description:
+        '对应操作的参数对象（如 { topic } / { groupId, member, label } / { rpBoostMode, customPrompt }）。',
     },
   },
   required: ['method'],
@@ -99,27 +100,39 @@ async function mountResident(
   const world = new HumanlikeWorld({ cfg, dataDir: directory, timezone })
   const template = readFileSync(ENV_PROMPT_PATH, 'utf8')
   let cachedPrompt = ''
-  let refreshing = false
+  let refreshing: Promise<void> | undefined
+  let dirty = false
+  const marker = template.indexOf('{{')
+  const prefix = marker < 0 ? template : template.slice(0, marker).trim()
+  const dynamic = marker < 0 ? '' : template.slice(marker)
 
-  const refreshPrompt = async (): Promise<void> => {
-    if (disposed || refreshing) return
-    refreshing = true
-    try {
-      const vars = await world.envPromptVars()
-      let rendered = template
-      for (const [k, v] of Object.entries(vars)) {
-        rendered = rendered.replaceAll(`{{${k}}}`, v ?? '')
-      }
-      cachedPrompt = rendered.trim()
-    } catch (err) {
-      ctx.logger?.warn?.(`[dsh-humanlike:${binding.id}] 刷新前缀失败：${String(err)}`)
-    } finally {
-      refreshing = false
-    }
+  // 合并并发更新。运行时上下文在 pre-step 返回后由 DSH 再读取一次。
+  const refreshPrompt = (): Promise<void> => {
+    if (disposed) return Promise.resolve()
+    dirty = true
+    if (!refreshing)
+      refreshing = Promise.resolve()
+        .then(async () => {
+          while (dirty && !disposed) {
+            dirty = false
+            const vars = await world.envPromptVars()
+            const rendered = dynamic.replace(/\{\{([a-z0-9._-]+)\}\}/gi, (_, key) => vars[key] ?? '')
+            if (!disposed) cachedPrompt = rendered.trim()
+          }
+        })
+        .catch(() => {
+          cachedPrompt = ''
+          ctx.logger?.warn?.('人味本轮未读到提示，继续原会话。')
+        })
+        .finally(() => {
+          refreshing = undefined
+        })
+    return refreshing
   }
 
-  const currentAgent = () => (!disposed && !ac.signal.aborted && isMounted() ? ctx.agents.get(agent.id) : undefined)
-  const isOwner = () => currentAgent()?.id === binding.sessionId
+  const currentAgent = () =>
+    !disposed && !ac.signal.aborted && isMounted() ? ctx.agents.get(agent.id) : undefined
+  const isOwner = () => currentAgent() === agent && agent.id === binding.sessionId
   const wakeQueue = new DshWakeQueue(
     ctx,
     currentAgent,
@@ -134,7 +147,9 @@ async function mountResident(
     wakeQueue,
     identity: binding.id,
     sessionId: binding.sessionId,
-    onRefreshPrompt: () => { void refreshPrompt() },
+    onRefreshPrompt: () => {
+      void refreshPrompt()
+    },
   })
 
   const outputTap = world.outputTap()
@@ -143,8 +158,8 @@ async function mountResident(
     disposed = true
     ac.abort()
     await wakeQueue.stop()
+    await Promise.allSettled([...inflight, refreshing])
     await world.stop()
-    await Promise.allSettled([...inflight])
   })
 
   // 1. 注册全部人味工具（含 10 大子模块 + agency + feedback + doctor）
@@ -162,8 +177,11 @@ async function mountResident(
             { type: 'text', text: typeof output === 'string' ? output : JSON.stringify(output) },
           ],
         },
-        async execute(args: Record<string, unknown>, execCtx: { agent?: { id?: string }; signal?: AbortSignal }) {
-          if (!isOwner() || execCtx.agent?.id !== binding.sessionId) {
+        async execute(
+          args: Record<string, unknown>,
+          execCtx: { agent?: { id?: string }; signal?: AbortSignal },
+        ) {
+          if (!isOwner() || execCtx.agent !== agent) {
             throw new Error('人味档案身份与当前 DSH 会话不匹配')
           }
           validateToolParams(rawParams, strippedParams, args)
@@ -183,23 +201,26 @@ async function mountResident(
             if (res && typeof res === 'object' && 'failed' in res && (res as { failed?: boolean }).failed) {
               throw new Error(String((res as { text?: string }).text ?? '人味工具执行失败'))
             }
-            return res && typeof res === 'object' && 'text' in res ? String((res as { text?: string }).text) : JSON.stringify(res)
+            return res && typeof res === 'object' && 'text' in res
+              ? String((res as { text?: string }).text)
+              : JSON.stringify(res)
           } finally {
             inflight.delete(p)
           }
         },
       },
-      { when: ({ agent: a }: { agent?: { id?: string } }) => isOwner() && a?.id === binding.sessionId },
+      { when: ({ agent: a }: { agent?: { id?: string } }) => isOwner() && a === agent },
     )
   }
 
   // 2. 可选注册 DSH 专用 humanlike_studio 管理工具（无 WebUI 时也能管理偏好/足迹/角色/自定义模块/备份）
-  if (binding.enableStudioTool !== false) {
+  if (binding.enableStudioTool === true) {
     const strippedStudio = stripUnsupportedJsonSchema(STUDIO_TOOL_SCHEMA)
     ctx.tools.register(
       {
         name: 'humanlike_studio',
-        description: '管理人味养成台状态（overview/previewPrompt/saveCustomPrompt/upsertCustomModule/upsertGroupRole/removePreference/clearFootprints/clearRecentClicheHits/exportBackup/importBackup）。',
+        description:
+          '管理人味养成台状态（overview/previewPrompt/addInterest/pauseInterest/resumeInterest/dropInterest/saveCustomPrompt/upsertCustomModule/upsertGroupRole/removePreference/clearFootprints/clearRecentClicheHits/exportBackup/importBackup）。',
         parameters: strippedStudio,
         output: {
           schema: {},
@@ -207,79 +228,151 @@ async function mountResident(
             { type: 'text', text: typeof output === 'string' ? output : JSON.stringify(output, null, 2) },
           ],
         },
-        async execute(args: { method: string; payload?: Record<string, unknown> }, execCtx: { agent?: { id?: string } }) {
-          if (!isOwner() || execCtx.agent?.id !== binding.sessionId) {
+        async execute(
+          args: { method: string; payload?: Record<string, unknown> },
+          execCtx: { agent?: { id?: string } },
+        ) {
+          if (!isOwner() || execCtx.agent !== agent) {
             throw new Error('人味档案身份与当前 DSH 会话不匹配')
           }
           validateToolParams(STUDIO_TOOL_SCHEMA, strippedStudio, args)
-          const invoke = (world as unknown as { invokeStudio(m: string, a: unknown[]): Promise<unknown> }).invokeStudio.bind(world)
-          const res = await invoke(args.method, [args.payload ?? {}])
-          void refreshPrompt()
-          return res
+          const work = Promise.resolve(world.webUi().invoke!('studio', args.method, [args.payload ?? {}]))
+          inflight.add(work)
+          try {
+            const res = await work
+            await refreshPrompt()
+            return res
+          } finally {
+            inflight.delete(work)
+          }
         },
       },
-      { when: ({ agent: a }: { agent?: { id?: string } }) => isOwner() && a?.id === binding.sessionId },
+      { when: ({ agent: a }: { agent?: { id?: string } }) => isOwner() && a === agent },
     )
   }
 
-  // 3. 挂载动态系统提示词段
   ctx.systemPrompt.section({
     name: 'world:humanlike',
     order: 500,
     interpolate: false,
-    text: (pCtx) => (isOwner() && pCtx.agent?.id === binding.sessionId ? cachedPrompt : ''),
+    text: (p) => (isOwner() && p.agent === agent ? prefix : ''),
   })
-
-  // 4. 桥接 DSH 会话入站/出站事件 → HumanlikeWorld.onEvent + OutputTap
-  const onSessionEvent = (payload: { agent?: DshAgentLike; event?: DshSessionEventLike }) => {
-    const targetAgent = payload?.agent
-    if (!targetAgent || targetAgent.id !== binding.sessionId || !isOwner()) return
-    const ev = payload.event
-    if (!ev) return
-    const text = extractTextFromSessionEvent(ev)
-    if (!text) return
-    const role = ev.message?.role ?? ev.role
-    if (role === 'user' && ev.message?.source?.kind !== 'humanlike') {
-      void world.onEvent({
-        origin: 'external',
-        source: 'dsh',
-        type: 'message',
-        senderKey: `dsh:c2c:${binding.sessionId}`,
-        text,
-        ts: new Date().toISOString(),
-        meta: { sessionId: binding.sessionId, target: { kind: 'c2c' } },
-      } as never).then(() => refreshPrompt())
-    } else if (role === 'assistant') {
-      outputTap?.onEvent?.({ type: 'response.output_text.delta', delta: text } as never)
-      outputTap?.onRoundEnd?.()
-      void refreshPrompt()
+  ctx.systemPrompt.context({
+    name: 'humanlike',
+    order: 500,
+    interpolate: false,
+    text: (p) => (isOwner() && p.agent === agent ? cachedPrompt : ''),
+  })
+  let applied = agent.session.seq - 1
+  ctx.on('session/event', (session: unknown, ev: DshSessionEventLike) => {
+    if (session !== agent.session || !isOwner() || !Number.isSafeInteger(ev?.seq) || ev.seq <= applied) return
+    applied = ev.seq
+    if (ev.type === 'turn/end') {
+      world.onTurnEnded()
+      return
     }
-  }
-
-  ctx.on('agent/session', onSessionEvent)
-  ctx.on('agent/inbox', (payload: { agent?: DshAgentLike }) => {
-    if (payload?.agent?.id === binding.sessionId && isOwner()) void refreshPrompt()
+    const row = envelope(ev, binding.sessionId)
+    if (!row) return
+    if (row.origin === 'external') {
+      void world.onEvent(row as never).catch(() => ctx.logger?.warn?.('人味跳过一条无法读取的消息。'))
+    } else {
+      outputTap?.onEvent?.({ type: 'response.output_text.delta', delta: row.text } as never)
+      outputTap?.onRoundEnd?.()
+    }
   })
-  ctx.on('agent/pre-step', (payload: { agent?: DshAgentLike }) => {
-    if (payload?.agent?.id === binding.sessionId && isOwner()) void refreshPrompt()
-  })
-
+  ctx.on(
+    'agent/pre-step',
+    async (p: { agent: DshAgentLike; signal?: AbortSignal }, next: () => Promise<{ kind: string }>) => {
+      const decision = await next()
+      if (decision.kind === 'enter' && p.agent === agent && isOwner() && !p.signal?.aborted)
+        await refreshPrompt()
+      return decision
+    },
+  )
   await world.start(host as never)
   await refreshPrompt()
+}
+
+/** 新装可直接试用。轻量模式仅检查同一会话内最近的可见回复，不建立常驻档案。 */
+function light(ctx: DshContextLike) {
+  const active = new WeakMap<DshAgentLike, { signal: AbortSignal; text: string }>()
+  ctx.systemPrompt.context({
+    name: 'humanlike',
+    order: 500,
+    interpolate: false,
+    text: ({ agent, signal }) => {
+      if (!agent) return ''
+      const v = active.get(agent)
+      return v && v.signal === signal && !signal?.aborted ? v.text : ''
+    },
+  })
+  ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+    active.delete(agent)
+    const decision = await next()
+    if (decision.kind !== 'enter' || signal.aborted) return decision
+    try {
+      const s = agent.session
+      if (!s || s.id !== agent.id || s.header?.origin === 'subagent' || s.header?.delegationDepth > 0)
+        return decision
+      if (ctx.agents.roots && !ctx.agents.roots().includes(agent)) return decision
+      const current = decision.messages
+        .filter((m: any) => m.role === 'user' && m.source?.kind === 'user')
+        .at(-1)
+      const msg = current?.content
+        ?.filter((b: any) => b?.type === 'text')
+        .map((b: any) => b.text)
+        .join('\n')
+        .trim()
+      if (!msg || msg.length > 600 || /^(?:[!/#]|\x60\x60\x60|diff --git |Traceback )/.test(msg))
+        return decision
+      const ids = s.surface?.nodes ? new Set(s.surface.nodes.slice(-64)) : undefined
+      for (let i = s.seq - 1; i >= Math.max(0, s.inheritedEventCount ?? 0, s.seq - 96); --i) {
+        if (ids && !ids.has(i)) continue
+        const ev = s.eventAt(i)
+        if (!ev) continue
+        if (Date.now() - ev.time > 1200000) break
+        if (ev.type === 'user/message' && ev.data?.source?.kind === 'user') break
+        if (ev.type !== 'assistant/message') continue
+        const row = visible(ev)
+        if (row && !row.input && row.text.length <= 1400) {
+          const text = detectAiCliche(row.text, { rpOn: true, workMode: false })
+          if (text) active.set(agent, { signal, text })
+        }
+        break
+      }
+    } catch {
+      /* 读不到可见消息时不打断主循环。 */
+    }
+    return decision
+  })
+  ctx.on('agent/disposed', ({ agent }) => {
+    active.delete(agent)
+  })
 }
 
 export async function apply(ctx: DshContextLike, config: DshHumanlikePluginConfig): Promise<void> {
   const bindings = config.bindings ?? []
   validateBindings(bindings)
+  if (!bindings.length) {
+    if (config.styleWhenUnbound !== false) light(ctx)
+    return
+  }
   const rootDir = resolve(config.dataDir || join(resolveDefaultDshHome(), 'worlds', 'humanlike'))
-  const mounted = new Map<string, { scopeUid: number; active: boolean; fiber?: { dispose: () => Promise<void> } }>()
+  const mounted = new Map<
+    string,
+    { scopeUid: number; active: boolean; fiber?: { dispose: () => Promise<void> } }
+  >()
   const locks = new Map<string, Promise<void>>()
   let pluginDisposed = false
 
   const serialize = (id: string, fn: () => Promise<void>): Promise<void> => {
     const next = (locks.get(id) ?? Promise.resolve()).catch(() => {}).then(fn)
     locks.set(id, next)
-    void next.finally(() => { if (locks.get(id) === next) locks.delete(id) }).catch(() => {})
+    void next
+      .finally(() => {
+        if (locks.get(id) === next) locks.delete(id)
+      })
+      .catch(() => {})
     return next
   }
 
@@ -296,7 +389,11 @@ export async function apply(ctx: DshContextLike, config: DshHumanlikePluginConfi
       if (pluginDisposed) return
       const binding = bindings.find((b) => b.enabled !== false && b.sessionId === agent.id)
       if (!binding) return
-      if (agent.session.header?.origin === 'subagent' || (agent.session.header?.delegationDepth ?? 0) > 0) {
+      if (
+        (ctx.agents.roots && !ctx.agents.roots().includes(agent)) ||
+        agent.session.header?.origin === 'subagent' ||
+        (agent.session.header?.delegationDepth ?? 0) > 0
+      ) {
         ctx.logger?.warn?.(`[dsh-humanlike:${binding.id}] 忽略子会话 ${agent.id}（人味档案仅绑定主会话）`)
         return
       }
@@ -338,14 +435,14 @@ export async function apply(ctx: DshContextLike, config: DshHumanlikePluginConfi
     })
 
   ctx.on('agent/created', ({ agent }: { agent: DshAgentLike }) => {
-    void tryMount(agent).catch((err) => ctx.logger?.error?.(`[dsh-humanlike] 挂载失败：${String(err)}`))
+    return tryMount(agent).catch((err) => ctx.logger?.error?.(`[dsh-humanlike] 挂载失败：${String(err)}`))
   })
 
   ctx.on('agent/disposed', ({ agent }: { agent: DshAgentLike }) => {
     const entry = mounted.get(agent.id)
     if (!entry || entry.scopeUid !== agent.ctx.fiber.uid) return
     entry.active = false
-    void serialize(agent.id, async () => {
+    return serialize(agent.id, async () => {
       await entry.fiber?.dispose()
       if (mounted.get(agent.id) === entry) mounted.delete(agent.id)
     }).catch((err) => ctx.logger?.warn?.(`[dsh-humanlike] 卸载失败：${String(err)}`))

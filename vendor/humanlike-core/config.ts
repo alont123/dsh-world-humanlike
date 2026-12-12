@@ -1,9 +1,4 @@
-/**
- * 人味 World 的配置段：worlds.humanlike。
- *
- * v0.3.0：支持 7 个子模块独立开关（未启用的模块不启动定时器、不注册工具、不占前缀），
- * 并提供面向弱 RP / 轻快模型（如 DeepSeek 4.1 Flash）的人设中立表达强化开关 `rpBoost`。
- */
+/** worlds.humanlike 配置。预设选模块，rpBoost 控制内置语感参考。 */
 import type { ConfigGroup, ConfigProperty } from 'cortico/core/types.ts'
 import { AFFINITY_CONFIG_GROUP, AFFINITY_DEFAULTS, type AffinityConfigSection } from './modules/affinity/config.ts'
 import { LEARN_CONFIG_GROUP, LEARN_DEFAULTS, type LearnConfigSection } from './modules/learn/config.ts'
@@ -53,13 +48,13 @@ export interface HumanlikeConfigSection {
   preset?: HumanlikePreset
   /** 仅从旧版人味升级时，由操作者显式选择复制根目录旧文件。 */
   migrateLegacyData: boolean
-  /** 面向弱 RP / 轻快模型（如 ds4.1flash）的人设中立人味强化段，去除客服腔与日志体。 */
+  /** 内置语感参考。 */
   rpBoost: boolean
   /** 精简工具模式：把同类脉冲工具合并为 action 家族工具，减少工具表体积。 */
   compactTools: boolean
   /** 老用户可选补充提示词（也可以在「人味养成台」WebUI 里可视化编辑并切换追加/替代模式）。 */
   customPrompt?: string
-  /** 七个子模块的独立开关；关闭的模块不启定时器、不暴露工具、不占前缀。 */
+  /** 各子模块的独立开关；关闭的模块不启定时器、不暴露工具、不占前缀。 */
   modules: HumanlikeModulesConfig
 
   /** 情绪与交情（好感账、情绪块）。 */
@@ -164,25 +159,25 @@ const HUMANLIKE_ROOT_GROUP: ConfigGroup = {
         enum: ['custom', 'companion', 'group', 'strong_model'],
         title: '开箱场景预设',
         'x-hot': false,
-        description: '新手一键选择：custom=按下方独立开关；companion=私聊养崽/对象（开启情绪陪伴与 rpBoost）；group=水群乐子人（开交情/学梗/作息/心境）；strong_model=强模型精简版（Gemini/Claude 等，自动关 rpBoost）。修改后需重启人味 World。',
+        description: 'custom 按独立开关配置。companion 适合私聊，group 适合群聊，两者开启语感参考。strong_model 沿用 companion 的模块并关闭语感参考。更改后请重启人味 World。',
       },
       'worlds.humanlike.rpBoost': {
         type: 'boolean',
-        title: '弱 RP 模型人味强化（去客服腔 / 情绪价值双轨）',
-        'x-hot': true,
-        description: '默认开启。用人设中立的简短正反对照帮轻快/弱 RP 模型（如 DeepSeek 4.1 Flash）戒掉客服腔和日志体，并区分群聊短句与私聊情绪陪伴，绝不塞入特定角色口癖或动作。重载前缀后生效。',
+        title: '聊天语感参考',
+        'x-hot': false,
+        description: '在 custom 预设中可开启。用几句话区分闲聊接梗、陪伴和认真提问，具体口吻交给角色。更改后请重启人味 World。',
       },
       'worlds.humanlike.compactTools': {
         type: 'boolean',
-        title: '精简工具模式（合并子模块家族工具）',
+        title: '精简工具模式',
         'x-hot': false,
-        description: '默认开启。将交情/作息/一起/惦记/学梗/心境各自的多工具合并为单一多动作入口，显著减少工具表体积与模型工具幻觉；关闭则展开为独立工具名。修改后需重启人味 World。',
+        description: '默认把同类工具合并到一个入口，用 action 选择操作。关闭后使用独立工具名。更改后请重启人味 World。',
       },
       'worlds.humanlike.customPrompt': {
         type: 'string',
-        title: '老用户自定义补充提示词（可选）',
-        'x-hot': true,
-        description: '如果你已经养了一段时间、有自己的记忆与聊天规则，可以在这里填补充约束，或直接打开「人味养成台」可视化面板管理自定义提示词与自定义模块。',
+        title: '自定义补充提示词',
+        'x-hot': false,
+        description: '养成台中保存的提示词优先，留空时使用这里的文字。更改此配置后请重启人味 World。',
       },
       'worlds.humanlike.modules.affinity': {
         type: 'boolean',
@@ -212,7 +207,7 @@ const HUMANLIKE_ROOT_GROUP: ConfigGroup = {
         type: 'boolean',
         title: '启用：心境余韵与内心碎碎念（pulse）',
         'x-hot': false,
-        description: '情绪按时间自然衰减（避免秒切失忆）+ 仅自己可见的短期内心小纸条（24h 自动淡忘）。默认开启，零定时器，对弱 RP 模型友好。',
+        description: '心情随时间回落。短期碎碎念会进入模型上下文，24 小时后淡忘。默认开启。',
       },
       'worlds.humanlike.modules.learn': {
         type: 'boolean',
@@ -236,7 +231,7 @@ const HUMANLIKE_ROOT_GROUP: ConfigGroup = {
         type: 'boolean',
         title: '启用：口风参照（voice）',
         'x-hot': false,
-        description: '从真实聊天片段里提炼句长、短句占比、标点习惯与口语虚词，生成「口风卡」并在回复贴近参考原句时提醒用自己的话改写。默认关闭，需要时开启。',
+        description: '口风卡与自动学话默认关闭。开启自动学话后，默认会在本地保存待审原话。将 voice.learn.bufferCap 设为 0 可只统计。',
       },
       'worlds.humanlike.modules.feeling': {
         type: 'boolean',
@@ -281,7 +276,7 @@ function rebaseGroup(group: ConfigGroup, module: string): ConfigGroup {
   }
 }
 
-/** 控制台按声明顺序渲染：总闸与子模块开关在前，随后是七个模块细项。 */
+/** 控制台按声明顺序渲染：总闸与子模块开关在前，随后是各模块细项。 */
 export const HUMANLIKE_CONFIG_GROUPS: readonly ConfigGroup[] = [
   HUMANLIKE_ROOT_GROUP,
   rebaseGroup(AFFINITY_CONFIG_GROUP, 'affinity'),
