@@ -1,4 +1,4 @@
-/** 人味 · DSH。每个主会话单独挂载，通用核心同步至 0.9.7。 */
+/** 人味 · DSH。每个主会话单独挂载，通用核心同步至 0.10.0。 */
 import { detectAiCliche } from '../vendor/humanlike-core/hygiene.ts'
 import { readFileSync } from 'node:fs'
 import { lstat, mkdir } from 'node:fs/promises'
@@ -11,6 +11,7 @@ function resolveDefaultDshHome(): string {
   return env ? resolve(env) : join(homedir(), '.dsh')
 }
 
+import { effects, MODULE_GUIDE, MODULE_NAMES } from '../vendor/humanlike-core/scenes.ts'
 import { HumanlikeWorld } from '../vendor/humanlike-core/world.ts'
 import {
   createDshWorldHost,
@@ -46,6 +47,7 @@ const STUDIO_TOOL_SCHEMA: Record<string, unknown> = {
       enum: [
         'overview',
         'previewPrompt',
+        'footprint',
         'addInterest',
         'pauseInterest',
         'resumeInterest',
@@ -162,10 +164,12 @@ async function mountResident(
     await world.stop()
   })
 
+  const declarations: { name: string; description: string; parameters: Record<string, unknown> }[] = []
   // 1. 注册全部人味工具（含 10 大子模块 + agency + feedback + doctor）
   for (const tool of world.tools()) {
     const rawParams = (tool.parameters ?? { type: 'object', properties: {} }) as Record<string, unknown>
     const strippedParams = stripUnsupportedJsonSchema(rawParams)
+    declarations.push({ name: tool.name, description: tool.description, parameters: strippedParams })
     ctx.tools.register(
       {
         name: tool.name,
@@ -216,11 +220,35 @@ async function mountResident(
   // 2. 可选注册 DSH 专用 humanlike_studio 管理工具（无 WebUI 时也能管理偏好/足迹/角色/自定义模块/备份）
   if (binding.enableStudioTool === true) {
     const strippedStudio = stripUnsupportedJsonSchema(STUDIO_TOOL_SCHEMA)
+    const description =
+      '人味养成台。footprint 只读查看模块开销、唤醒、联网与存储，overview 查看状态，其他管理操作见 method。'
+    declarations.push({ name: 'humanlike_studio', description, parameters: strippedStudio })
+    const footprint = async () => {
+      const data = await world.footprint(declarations)
+      const behavior = effects(data.preset, data.prefs, data.live)
+      const silent = Boolean(binding.silentMode || binding.paused)
+      const rows = MODULE_NAMES.filter((id) => data.live[id]).map((id) => ({
+        id,
+        ...MODULE_GUIDE[id],
+        ...data.rows[id],
+        wake: !silent && behavior.wake.includes(id),
+        network: id === 'learn' ? '查词时访问外站' : id === 'real' ? '可访问配置的控制台' : '无',
+      }))
+      return {
+        preset: data.preset,
+        total: data.total,
+        base: data.rows.base,
+        rows,
+        wake: silent ? [] : behavior.wake,
+        voiceCollection: behavior.collect,
+        candidateCap: behavior.collect ? data.prefs.buffer : 0,
+        note: 'UTF-8 字节数除以 2.2 粗估 tokens。工具含管理工具，不含宿主的消息封装和实际调用。',
+      }
+    }
     ctx.tools.register(
       {
         name: 'humanlike_studio',
-        description:
-          '管理人味养成台状态（overview/previewPrompt/addInterest/pauseInterest/resumeInterest/dropInterest/saveCustomPrompt/upsertCustomModule/upsertGroupRole/removePreference/clearFootprints/clearRecentClicheHits/exportBackup/importBackup）。',
+        description,
         parameters: strippedStudio,
         output: {
           schema: {},
@@ -236,11 +264,14 @@ async function mountResident(
             throw new Error('人味档案身份与当前 DSH 会话不匹配')
           }
           validateToolParams(STUDIO_TOOL_SCHEMA, strippedStudio, args)
-          const work = Promise.resolve(world.webUi().invoke!('studio', args.method, [args.payload ?? {}]))
+          const work =
+            args.method === 'footprint'
+              ? footprint()
+              : Promise.resolve(world.webUi().invoke!('studio', args.method, [args.payload ?? {}]))
           inflight.add(work)
           try {
             const res = await work
-            await refreshPrompt()
+            if (args.method !== 'footprint') await refreshPrompt()
             return res
           } finally {
             inflight.delete(work)

@@ -353,3 +353,91 @@ test('未选管理工具时无法通过模型读写养成台', async () => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('新场景沿用原配置入口，旧绑定和无绑定行为不变', () => {
+  const one = (opts) => plugin.Config({ bindings: [{ id: 'demo', sessionId: 'sid', ...opts }] }).bindings[0]
+  assert.equal(one({}).preset, undefined)
+  assert.equal(one({ humanlike: { preset: 'group' } }).preset, undefined)
+  for (const preset of [
+    'light_chat',
+    'roleplay',
+    'daily',
+    'autonomous',
+    'custom',
+    'companion',
+    'group',
+    'strong_model',
+  ])
+    assert.equal(one({ preset }).preset, preset)
+  assert.throws(() => one({ preset: 'missing' }))
+})
+test('新场景和 DSH 管理工具按当前会话给出实际注册开销，不回传提示原文', async () => {
+  for (const preset of ['light_chat', 'roleplay', 'daily', 'autonomous']) {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-humanlike-scene-'))
+    const host = createMockDshHost()
+    try {
+      const agent = host.addAgent('sess-1')
+      const binding = {
+        id: 'scene',
+        sessionId: 'sess-1',
+        preset,
+        enableStudioTool: true,
+        silentMode: true,
+        humanlike: {
+          customPrompt: '海边的小橘子',
+          modules: { learn: true, real: true },
+          voice: { learn: { enabled: true } },
+        },
+      }
+      await plugin.apply(host.rootCtx, plugin.Config({ dataDir: dir, bindings: [binding] }))
+      assert.ok(!host.tools.some((t) => /learn|real/.test(t.def.name)))
+      const admin = host.tools.find((t) => t.def.name === 'humanlike_studio')
+      const bill = await admin.def.execute({ method: 'footprint' }, { agent })
+      assert.equal(bill.preset, preset)
+      assert.equal(bill.voiceCollection, false)
+      assert.deepEqual(bill.wake, [])
+      assert.equal(bill.total.tools.count, host.tools.length)
+      const actual = host.tools.reduce(
+        (n, { def: { name, description, parameters } }) =>
+          n + Buffer.byteLength(JSON.stringify({ name, description, parameters })),
+        0,
+      )
+      assert.equal(bill.total.tools.bytes, actual)
+      assert.doesNotMatch(JSON.stringify(bill), /海边的小橘子|sess-1/)
+      if (preset === 'light_chat') {
+        assert.equal(host.tools.length, 1)
+        assert.deepEqual(bill.rows, [])
+      }
+      if (preset === 'roleplay')
+        assert.deepEqual(
+          bill.rows.map((r) => r.id),
+          ['voice', 'feeling'],
+        )
+      await assert.rejects(
+        () => admin.def.execute({ method: 'footprint' }, { agent: { id: 'sess-1' } }),
+        /身份/,
+      )
+    } finally {
+      await host.disposeAll()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+test('轻量绑定不会顺手启用管理工具，也没有自动唤醒', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-humanlike-lite-'))
+  const h = createMockDshHost()
+  try {
+    const agent = h.addAgent('demo')
+    await plugin.apply(
+      h.rootCtx,
+      plugin.Config({ dataDir: dir, bindings: [{ id: 'scene', sessionId: 'demo', preset: 'light_chat' }] }),
+    )
+    assert.equal(h.tools.length, 0)
+    assert.match(h.contexts[0].text({ agent }), /挑一句/)
+    assert.deepEqual(agent._steered, [])
+    assert.deepEqual(agent._injected, [])
+  } finally {
+    await h.disposeAll()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

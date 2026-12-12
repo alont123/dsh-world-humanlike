@@ -1,6 +1,6 @@
 {
   "name": "dsh-world-humanlike",
-  "version": "0.2.0",
+  "version": "0.3.0-rc.1",
   "description": "人味 · DeepSeek Harness 角色聊天扩展。开箱可用的套话提醒，可按主会话绑定独立兴趣手记、口风参照与长期档案。",
   "type": "module",
   "main": "./dist/index.js",

@@ -2,6 +2,7 @@
  * DSH 插件配置 Schema（@deepseek-ai/schemastery）与工具参数 JSON Schema 兼容层。
  */
 import Schema from '@deepseek-ai/schemastery'
+import { PRESETS, isPreset, type HumanlikePreset } from '../vendor/humanlike-core/scenes.ts'
 import {
   HUMANLIKE_DEFAULTS,
   HUMANLIKE_MODULES_DEFAULTS,
@@ -13,6 +14,8 @@ export interface HumanlikeBinding {
   id: string
   /** 绑定的 DSH 主会话 sessionId。 */
   sessionId: string
+  /** 可选场景。省略时保留旧版 humanlike.preset 与开关。 */
+  preset?: HumanlikePreset
   /** 是否启用该绑定（默认 true）。 */
   enabled?: boolean
   /** 暂停主动推送（默认 false）。 */
@@ -21,7 +24,7 @@ export interface HumanlikeBinding {
   silentMode?: boolean
   /** 时区（默认 Asia/Shanghai）。 */
   timezone?: string
-  /** 是否注册 DSH 专用的 humanlike_studio 管理工具（默认 true）。 */
+  /** 是否注册 DSH 专用的 humanlike_studio 管理工具（默认 false）。 */
   enableStudioTool?: boolean
   /** 完整透传 cortico-world-humanlike-alont1 的全部配置段（10 大子模块全支持）。 */
   humanlike?: Partial<HumanlikeConfigSection>
@@ -40,6 +43,9 @@ export interface DshHumanlikePluginConfig {
 const BindingSchema = Schema.object({
   id: Schema.string().required().description('养娃档案 ID（用于独立数据目录）'),
   sessionId: Schema.string().required().description('绑定的 DSH 主会话 ID'),
+  preset: Schema.union([...PRESETS]).description(
+    '聊天场景。light_chat 轻量闲聊，roleplay 角色扮演，daily 日常陪伴，autonomous 自主生活（可唤醒），custom 自定义。留空沿用原设置。',
+  ),
   enabled: Schema.boolean().default(true).description('是否启用'),
   paused: Schema.boolean().default(false).description('暂停主动提醒/搭话'),
   silentMode: Schema.boolean().default(false).description('静默模式（仅随下次对话捎带，不主动唤醒）'),
@@ -70,6 +76,7 @@ export function resolveBindingHumanlikeConfig(binding: HumanlikeBinding): Humanl
   return {
     ...HUMANLIKE_DEFAULTS,
     ...user,
+    preset: binding.preset ?? user.preset ?? HUMANLIKE_DEFAULTS.preset,
     enabled: true,
     compactTools: user.compactTools !== false,
     modules: baseModules,
@@ -95,6 +102,7 @@ export function validateBindings(bindings: readonly HumanlikeBinding[]): void {
   const ids = new Set<string>()
   const sessions = new Set<string>()
   for (const b of bindings) {
+    if (b.preset !== undefined && !isPreset(b.preset)) throw new Error('人味不认识这个场景，请检查 preset')
     const id = String(b.id ?? '').trim()
     const sid = String(b.sessionId ?? '').trim()
     if (!id || id !== b.id || id === '.' || id.length > 96 || /[\x00-\x1f/\\:]|\.\./.test(id))
