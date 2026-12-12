@@ -1,4 +1,4 @@
-/** 人味 · DSH。每个主会话单独挂载，通用核心同步至 0.10.0。 */
+/** 人味 · DSH。每个主会话单独挂载，通用核心同步至 0.9.9。 */
 import { detectAiCliche } from '../vendor/humanlike-core/hygiene.ts'
 import { readFileSync } from 'node:fs'
 import { lstat, mkdir } from 'node:fs/promises'
