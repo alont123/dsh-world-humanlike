@@ -1,24 +1,25 @@
-# 人味 · DeepSeek Harness 0.3.0
+# 人味 · DeepSeek Harness 0.3.1
 
 朋友说“又下雨了”，角色上轮还在说“我会稳稳地接住你的情绪”。人味会在下一轮给一句短提示，提醒它从眼前那件事开口。至于想抱怨湿掉的鞋，还是想去听雨，留给角色自己。
 
 ## 先聊起来
 
-在安装了 DeepSeek Harness（DSH）的终端运行以下命令。下面以 `web` 配置为例，系统有多个配置时，选平时聊天用的那个。
+使用 DeepSeek 1214 时沿用 `deepseek-flash` 即可，其他模型也可以使用。请在已安装 DeepSeek Harness（DSH）的终端运行以下命令。下面以 `web` 配置为例，系统有多个配置时，选平时聊天用的那个。
 
 ```sh
-dsh plugin --profile web add dsh-world-humanlike@0.3.0
+dsh plugin --profile web add dsh-world-humanlike@0.3.1
 ```
 
-如果已经从 [GitHub Releases](https://github.com/alont123/dsh-world-humanlike/releases/tag/v0.3.0) 下载了安装包，也可以在文件所在的目录用绝对路径安装。
+如果已经从 [GitHub Releases](https://github.com/alont123/dsh-world-humanlike/releases/tag/v0.3.1) 下载了安装包，也可以在文件所在的目录用绝对路径安装。
 
 ```sh
-dsh plugin --profile web add "$PWD/dsh-world-humanlike-0.3.0.tgz"
+dsh plugin --profile web add "$PWD/dsh-world-humanlike-0.3.1.tgz"
 ```
 
 安装后重启对应的 DSH 服务。运行 `dsh web --dump-config` 查看生效的插件。直接用 Web 聊天就能体验，沿用 DSH 中选好的模型和 API。配置里应出现 `id: humanlike`。
 
-- **轻量模式**随安装生效。没有绑定时，取当前主会话最近 20 分钟内上一轮可见的模型文本。遇到典型客服腔、网文旁白或套话时，给当前请求一句固定的语感提示。普通对话可能完全没有提示。
+- **轻量模式**随安装生效。没有绑定时，取当前主会话最近 20 分钟内上一轮可见的模型文本。遇到「我会稳稳地接住你的情绪」之类的明显套话时，给当前请求一句短提示。偶尔说「我愣了」、夹句英文或列个清单都不会单独触发。遇到附图、代码或明确要求列步骤、改稿的请求，轻量模式会让开。
+- 「轻量闲聊」「角色扮演」「日常陪伴」「自主生活」四种绑定场景也只针对明显话术提醒。一次送来好几条消息，只要里面识别到任务或附件，这批就跳过聊天提醒。
 - 轻量模式不建人味档案，不提供工具，也不额外请求模型。DSH 原有的历史记录与模型服务设置保持不变。要停用它，可配置 `styleWhenUnbound: false`。
 - **长期档案**适合想让角色记住兴趣、关系和日常的用户。按主会话绑定，允许角色使用人味工具。配置了任何绑定后，未绑定会话不再加载轻量模式。
 
@@ -74,8 +75,8 @@ dsh plugin --profile web add "$PWD/dsh-world-humanlike-0.3.0.tgz"
 
 使用 Node.js 24 运行 `npm ci`、`npm test`、`npm pack --dry-run`。插件构建目标为 Node 22，运行完整 DSH 时遵循宿主的 Node 版本要求。
 
-在 DSH 0.2.2-rc.5 的真实会话、工具、系统提示与 agent loop 上做过联测。测试使用固定回复的离线模型，覆盖四种场景同装、五会话隔离、卸载后继续对话。这里验证的是接入行为，具体聊天效果也取决于模型、角色设定和历史。
+在 DSH 0.2.2-rc.5 和 0.3.0-rc.2 的真实会话、工具、系统提示与 agent loop 上做过联测。测试使用固定回复的离线模型，覆盖四种场景同装、五会话隔离、卸载后继续对话。这里验证的是接入行为，具体聊天效果也取决于模型、角色设定和历史。
 
-核心同步自 Cortico 人味 0.9.9。本仓库保留单会话的 DSH 适配。第三方组件的许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+核心以 Cortico 人味 0.9.9 为基础，已同步 0.9.12 的语感提示与套话识别调整。本仓库保留单会话的 DSH 适配。第三方组件的许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 [人味 GitHub](https://github.com/alont123/dsh-world-humanlike) · [人味 npm](https://www.npmjs.com/package/dsh-world-humanlike) · [会意 GitHub](https://github.com/alont123/dsh-world-huiyi-alont1) · [会意 npm](https://www.npmjs.com/package/dsh-world-huiyi-alont1)

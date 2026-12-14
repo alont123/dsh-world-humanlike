@@ -611,8 +611,8 @@ export class HumanlikeWorld implements World {
     })
   }
 
-  async envPromptVars(): Promise<Record<string, string>> {
-    return (await this.promptSnapshot()).vars
+  async envPromptVars(allowStyle = true): Promise<Record<string, string>> {
+    return (await this.promptSnapshot(false, allowStyle)).vars
   }
 
   private async promptReport() {
@@ -620,7 +620,7 @@ export class HumanlikeWorld implements World {
     return measurePrompt(readFileSync(ENV_PROMPT_FILE, 'utf8'), snapshot)
   }
 
-  private async promptSnapshot(preview = false) {
+  private async promptSnapshot(preview = false, allowStyle = true) {
     // 精力和作息依赖情绪桥的同一次快照。挂载后所有频道共享前缀，直到交接才刷新。
     const feeling = this.modules.find(m => m.id === 'feeling')?.world as FeelingModule | undefined
     if (feeling) await feeling.refreshBridge()
@@ -630,7 +630,7 @@ export class HumanlikeWorld implements World {
       modules: this.modules, cfg: this.cfg, custom: this.custom, scene, preview,
       context: () => ({
         agency: scene === 'group' || minimal(this.cfg.preset) ? '' : this.agency.toPromptSection(undefined, !this.observer && !preview),
-        style: !this.observer && this.builtinActive ? this.styleFatigueHint() : '',
+        style: allowStyle && !this.observer && this.builtinActive ? this.styleFatigueHint() : '',
         relationships: this.relationshipContext(channel, scene === 'group'),
         room: scene === 'group' ? this.room.renderGroupCue(channel) : '',
       }),
@@ -898,7 +898,7 @@ export class HumanlikeWorld implements World {
 
   /** 零成本动态防复读与 AI 腔多维纠偏（由 OutputHygiene 独立承担）。 */
   styleFatigueHint(): string {
-    return this.hygiene.styleFatigueHint()
+    return this.hygiene.styleFatigueHint(guided(this.cfg.preset))
   }
 
   outputTap(): OutputTap | undefined {

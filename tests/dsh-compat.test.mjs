@@ -228,7 +228,7 @@ test('DSH 全功能挂载：10 大子模块工具、JSON Schema 兼容、动态�
     })
     await host.emitEvent('session/event', agent.session, event)
     await host.emitEvent('session/event', agent.session, event)
-    const decision = { kind: 'enter', messages: [] }
+    const decision = { kind: 'enter', messages: [msg('接着聊聊')] }
     const [result] = await host.emitEvent(
       'agent/pre-step',
       { agent, signal: new AbortController().signal },
@@ -237,6 +237,20 @@ test('DSH 全功能挂载：10 大子模块工具、JSON Schema 兼容、动态�
     assert.equal(result, decision)
     assert.match(host.contexts[0].text({ agent }), /有具体想法就从那里开口/)
     assert.equal(host.contexts[0].text({ agent: subagent }), '')
+    for (const messages of [
+      [msg('把这段代码改写一下')],
+      [msg('请把上面这句话翻译成英文')],
+      [msg('只给我 git 命令')],
+      [msg('翻译一下'), msg('谢谢啦')],
+      [msg('嗯'), msg('请帮我写个程序')],
+      [msg('普通文本', 'runtime-context')],
+      [],
+    ]) {
+      await host.emitEvent('agent/pre-step', { agent }, async () => ({ kind: 'enter', messages }))
+      const context = host.contexts[0].text({ agent })
+      assert.doesNotMatch(context, /有具体想法就从那里开口/)
+      assert.match(context, /聊天语感参考/)
+    }
     await studio.def.execute(
       { method: 'addInterest', payload: { topic: '试试蓝色丝带', why: '喜欢这个颜色' } },
       { agent },
@@ -307,6 +321,53 @@ test('未绑定时不建档，不注册工具，近期可见的套话仅提醒�
     a.session.events[0] = bot('好呀')
     await step(a, msg('在吗'))
     assert.equal(hint(a), '')
+  } finally {
+    await h.disposeAll()
+  }
+})
+test('空绑定只提醒明确套话，保留动作、引用、口语和本轮任务', async () => {
+  const h = createMockDshHost()
+  try {
+    const a = h.addAgent('a', { events: [bot('好。')] })
+    await plugin.apply(h.rootCtx, plugin.Config({}))
+    const nextHint = async (last, current = msg('你猜后来怎么了')) => {
+      a.session.events[0] = bot(last)
+      const signal = new AbortController().signal
+      const decision = { kind: 'enter', messages: Array.isArray(current) ? current : [current] }
+      await h.emitEvent('agent/pre-step', { agent: a, signal }, async () => decision)
+      return h.contexts[0].text({ agent: a, signal })
+    }
+    const stock = '我会稳稳地接住你的情绪。'
+    assert.match(await nextHint(stock), /有具体想法/)
+    assert.match(await nextHint('还有什么我可以帮您的吗？'), /接/)
+    for (const last of [
+      '我愣了。你这也太突然了。',
+      '我在球门前稳稳接住了球。',
+      '这波我认，我把盐当成糖了。',
+      'actually 这词有三种意思。',
+      '第一，别吃葱。',
+      '你让删的那句是「我会稳稳地接住你的情绪」。',
+      '她说：“我理解你的感受。”',
+      '改掉这句：\n> 我理解你的感受。',
+      '```text\n希望对你有帮助\n```',
+      '```\n我理解你的感受。',
+      '`我理解你的感受`',
+    ]) assert.equal(await nextHint(last), '', last)
+    for (const request of [
+      '帮我把这段代码修一下',
+      '怎么修这个报错？',
+      '列三个步骤，写成清单。',
+      '只给我两条 git 命令。',
+      '只给 JSON。',
+      '帮我润色这段文案',
+      '看这里\n```python\nprint(42)\n```',
+    ]) assert.equal(await nextHint(stock, msg(request)), '', request)
+    const attachment = msg('看看这个')
+    attachment.content.push({ type: 'image', data: 'fixture' })
+    assert.equal(await nextHint(stock, attachment), '')
+    assert.equal(await nextHint(stock, [attachment, msg('谢啦')]), '')
+    assert.equal(await nextHint(stock, [msg('分三步说明'), msg('谢啦')]), '')
+    assert.match(await nextHint(stock, [msg('早'), msg('吃了没')]), /具体想法/)
   } finally {
     await h.disposeAll()
   }
@@ -394,6 +455,14 @@ test('新场景和 DSH 管理工具按当前会话给出实际注册开销，不
       const admin = host.tools.find((t) => t.def.name === 'humanlike_studio')
       const bill = await admin.def.execute({ method: 'footprint' }, { agent })
       assert.equal(bill.preset, preset)
+      const visiblePrompt = async (text, seq, request = '接着说') => {
+        await host.emitEvent('session/event', agent.session, { ...bot(text), seq })
+        await host.emitEvent('agent/pre-step', { agent }, async () => ({ kind: 'enter', messages: [msg(request)] }))
+        return host.contexts[0].text({ agent })
+      }
+      assert.doesNotMatch(await visiblePrompt('第一，起床。第二，睡觉。', 1), /## 聊天语感\n/)
+      assert.match(await visiblePrompt('我会稳稳地接住你的情绪。', 2), /有具体想法就从那里开口/)
+      assert.doesNotMatch(await visiblePrompt('我会稳稳地接住你的情绪。', 3, '翻译一下'), /有具体想法就从那里开口/)
       assert.equal(bill.voiceCollection, false)
       assert.deepEqual(bill.wake, [])
       assert.equal(bill.total.tools.count, host.tools.length)

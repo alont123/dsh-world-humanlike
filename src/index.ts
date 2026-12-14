@@ -1,5 +1,5 @@
-/** 人味 · DSH。每个主会话单独挂载，通用核心同步至 0.9.9。 */
-import { detectAiCliche } from '../vendor/humanlike-core/hygiene.ts'
+/** 人味 · DSH。每个主会话单独挂载，聊天提示只处理对应会话的可见回复。 */
+import { chatStyleTip, skipChatStyle } from '../vendor/humanlike-core/hygiene.ts'
 import { readFileSync } from 'node:fs'
 import { lstat, mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -77,6 +77,19 @@ const STUDIO_TOOL_SCHEMA: Record<string, unknown> = {
   required: ['method'],
 }
 
+type IncomingMessage = { role?: string; source?: { kind?: string }; content?: unknown }
+
+/** 只看这批真实输入。工具续步、带图或混有任务的批次都跳过聊天提醒。 */
+function isChatTurn(messages?: readonly IncomingMessage[]): boolean {
+  const current = messages?.filter(m => m?.role === 'user' && m.source?.kind === 'user')
+  if (!current?.length) return false
+  return current.every(({ content }) =>
+    Array.isArray(content) &&
+    content.every(b => b?.type === 'text' && typeof b.text === 'string') &&
+    !skipChatStyle(content.map(b => b.text).join('\n')),
+  )
+}
+
 async function mountResident(
   ctx: DshContextLike,
   opts: {
@@ -102,6 +115,7 @@ async function mountResident(
   const world = new HumanlikeWorld({ cfg, dataDir: directory, timezone })
   const template = readFileSync(ENV_PROMPT_PATH, 'utf8')
   let cachedPrompt = ''
+  let allowStyle = false
   let refreshing: Promise<void> | undefined
   let dirty = false
   const marker = template.indexOf('{{')
@@ -117,7 +131,7 @@ async function mountResident(
         .then(async () => {
           while (dirty && !disposed) {
             dirty = false
-            const vars = await world.envPromptVars()
+            const vars = await world.envPromptVars(allowStyle)
             const rendered = dynamic.replace(/\{\{([a-z0-9._-]+)\}\}/gi, (_, key) => vars[key] ?? '')
             if (!disposed) cachedPrompt = rendered.trim()
           }
@@ -313,10 +327,12 @@ async function mountResident(
   })
   ctx.on(
     'agent/pre-step',
-    async (p: { agent: DshAgentLike; signal?: AbortSignal }, next: () => Promise<{ kind: string }>) => {
+    async (p: { agent: DshAgentLike; signal?: AbortSignal }, next: () => Promise<{ kind: string; messages?: IncomingMessage[] }>) => {
       const decision = await next()
-      if (decision.kind === 'enter' && p.agent === agent && isOwner() && !p.signal?.aborted)
+      if (decision.kind === 'enter' && p.agent === agent && isOwner() && !p.signal?.aborted) {
+        allowStyle = isChatTurn(decision.messages)
         await refreshPrompt()
+      }
       return decision
     },
   )
@@ -340,22 +356,13 @@ function light(ctx: DshContextLike) {
   ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
     active.delete(agent)
     const decision = await next()
-    if (decision.kind !== 'enter' || signal.aborted) return decision
+    if (decision.kind !== 'enter' || !signal || signal.aborted) return decision
     try {
       const s = agent.session
       if (!s || s.id !== agent.id || s.header?.origin === 'subagent' || s.header?.delegationDepth > 0)
         return decision
       if (ctx.agents.roots && !ctx.agents.roots().includes(agent)) return decision
-      const current = decision.messages
-        .filter((m: any) => m.role === 'user' && m.source?.kind === 'user')
-        .at(-1)
-      const msg = current?.content
-        ?.filter((b: any) => b?.type === 'text')
-        .map((b: any) => b.text)
-        .join('\n')
-        .trim()
-      if (!msg || msg.length > 600 || /^(?:[!/#]|\x60\x60\x60|diff --git |Traceback )/.test(msg))
-        return decision
+      if (!isChatTurn(decision.messages)) return decision
       const ids = s.surface?.nodes ? new Set(s.surface.nodes.slice(-64)) : undefined
       for (let i = s.seq - 1; i >= Math.max(0, s.inheritedEventCount ?? 0, s.seq - 96); --i) {
         if (ids && !ids.has(i)) continue
@@ -366,7 +373,7 @@ function light(ctx: DshContextLike) {
         if (ev.type !== 'assistant/message') continue
         const row = visible(ev)
         if (row && !row.input && row.text.length <= 1400) {
-          const text = detectAiCliche(row.text, { rpOn: true, workMode: false })
+          const text = chatStyleTip(row.text)
           if (text) active.set(agent, { signal, text })
         }
         break
